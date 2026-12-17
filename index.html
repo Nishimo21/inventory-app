@@ -108,7 +108,7 @@ const firebaseConfig = {
   messagingSenderId: "1091737129182",
   appId: "1:1091737129182:web:232509aaf585340bb9724f"
 };
-let fbApp,fbDb,fbRef,fbConnected=false;
+let fbApp,fbDb,fbRef,fbConnected=false;let fbRoot=null; // fbRef=旧経路（読取・移行用） fbRoot=新経路（版番号方式）
 // 同期コード: 初回アクセス時に自動生成、複数PC同期に使用
 // 同期コードの保持: localStorage ＋ URL(?code=)。ブラウザのサイトデータ削除で localStorage が消えても、
 // ?code= 付きのURL（ブックマーク）から復元できる。新規発行時はコードをテキストファイルとして保存する。
@@ -152,6 +152,7 @@ try {
     fbApp=firebase.initializeApp(firebaseConfig,'inventoryDist');
     fbDb=firebase.database(fbApp);
     fbRef=fbDb.ref('dist_users/'+SYNC_CODE);
+    fbRoot=fbDb.ref('dist2/'+SYNC_CODE);
     fbConnected=true;
   }
 } catch(e) {
@@ -165,22 +166,12 @@ async function _anonAuth(){
     if(auth.currentUser)return true;
     await Promise.race([auth.signInAnonymously(),new Promise((_,r)=>setTimeout(()=>r(new Error('auth timeout')),6000))]);
     return true;
-  }catch(e){console.warn('Anonymous auth failed:',e);fbConnected=false;return false;}
+  }catch(e){console.warn('Anonymous auth failed:',e);return false;} // 62版: 認証失敗で同期を恒久停止しない（次の送受信で再試行し、失敗は同期状態に表示）
 }
 
-// Debounced Firebase write
-let _fbSaveTimer=null;
-function fbSave(data){
-  if(!fbConnected)return;
-  clearTimeout(_fbSaveTimer);
-  _fbSaveTimer=setTimeout(async()=>{
-    try{await _anonAuth();fbRef.child('state').set(data).catch(e=>console.warn('Firebase save error:',e));}catch(e){}
-  },500);
-}
-function fbSaveDetail(key,data){
-  if(!fbConnected)return;
-  (async()=>{try{await _anonAuth();fbRef.child('monthly_detail/'+key).set(data).catch(e=>console.warn('Firebase detail save error:',e));}catch(e){}})();
-}
+// 62版: クラウド送信は版番号方式（_cloudPush）に統一。fbSave/fbSaveDetail は送信の予約だけを行う
+function fbSave(data){if(typeof _cloudSchedulePush==='function')_cloudSchedulePush();}
+function fbSaveDetail(key,data){if(typeof _cloudSchedulePush==='function')_cloudSchedulePush();}
 // クラウドの明細を受け取ったとき: まずローカルの全複製（localStorage / IndexedDB退避 / 未保存メモリ）から最新を決め、その上でクラウドと新旧を比較する。
 // 保存時刻（_at）でクラウドが新しいと判定できた複製だけをローカルに保存する。判定できない（_at なし、または同時刻で内容が違う）ものは上書きせず記録して報告する。
 // IndexedDB の読込完了（_idbReady）を待ってから比較する（待たずに比較すると退避済みの最新複製を見落とす）
@@ -205,10 +196,422 @@ async function _mdCloudReconcile(det){
   return {saved,conflicts:notes,fails};
 }
 window._mdCloudReconcile=_mdCloudReconcile;
-function fbDeleteDetail(key){
-  if(!fbConnected)return;
-  try{fbRef.child('monthly_detail/'+key).remove().catch(e=>{});}catch(e){}
+function fbDeleteDetail(key){/* 62版: 明細は版に属する不変データ。削除は削除記録（monthlyDeleted）と次の版で反映 */}
+
+// ═══════════════════════════ クラウド同期（62版: 版番号方式）═══════════════════════════
+// 考え方
+//  ・共有データは「版」（rev=1,2,3…）として保存する。版は不変で、meta.rev が指す版だけが有効。
+//  ・送信は「取得した版（baseRev）がクラウドで今も有効なとき」だけ成功する。確認と書込は meta のトランザクション（クラウド側の比較交換）で一体化し、
+//    確認直後に別PCが更新した場合も取りこぼさない（トランザクションは衝突すると再実行され、rev が変わっていれば中止する）。
+//  ・不一致なら自動上書きはせず、このPCの未送信変更を退避（IndexedDB）して案内する。更新日時で勝者を決めない。
+//  ・起動時の自動送信（「ローカルの時刻が新しい」による送信）は廃止。受信に成功し、版が一致する場合の未送信変更だけを送る。
+//  ・基準月・表示設定・月替わり準備の自動記録（prepYM / lastReset / resetPending）は共有データに含めない（そのPC内だけに保存）。
+//  ・月次合計（monthlyData）・明細（detail）・棚卸・保護設定は同じ版に含めて反映する。明細は版の確定前に全部アップロードし、
+//    受信側も明細を全部取得してからローカルに反映する（途中の状態を同期成功にしない）。
+//  ・月次の削除は削除記録（monthlyDeleted）で区別する。記録のない消失は自動で解決せず退避して案内する。
+const APP_VER='62';
+const _CL_KEYS=['products','unlisted','removed','amazon_fba','amazon_self','mercari','mercariFiles','yahoo','returns','nai','lastSync','lastUpload','sheets','gasUrl','gasToken','sales_priceter','sales_mercari','sales_yahoo','mercari_orders','yahoo_fees','rakuma_fees','auction_fees','pendingShip','_manualPending','monthlyData','purchaseLog','removedPending','sales_yafuoku','sales_mercari_direct','sales_rakuma','customChannels','sales_custom','colorConfig','_detectedColors','openingInv','reimbursements','reimbursedSkus','expenses','creditCards','loans','expenseAccounts','enabledChannels','setupDone','yahooOrderTimes','mePreOverrides','costFix','dupDecisions','mdCancelConf','meSkuFix','mePreCxRes','feesMonthly','manualHist','cxDupDec','manualInv','monthlyDeleted'];
+const _CL_LOCAL_ONLY=['selectedYear','selectedMonth','resetPending','lastReset','prepYM','monthlyTasks','feesYM','mercariShopsAd','feesSet','yafuoku_ship_deduct']; // 共有しない（表示・月替わり準備の記録・基準月に連動する手数料の投影値。月別の手数料は feesMonthly として共有）
+const _CL_FEE_PROJ={yahoo_fees:['pr_ad','coupons'],auction_fees:['pr_ad','coupons','couponBurden','high_price_rate','high_price_threshold','high_price_target']};
+const _cl={dev:null,baseRev:0,baseKey:null,prevKey:null,det:{},syncedHash:null,lastPullAt:null,lastPushAt:null,lastErr:null,pulled:false,empty:false,pulling:false,pushing:false,pushAgain:false,unsent:false,conflict:null,held:null,stash:null,oldInfo:null,status:'未接続',log:[]};
+window._cl=_cl;
+let _clLoaded=false;
+function _clLoad(){if(_clLoaded)return;_clLoaded=true;try{const s=LS('inv_cloud');if(s&&typeof s==='object'){['dev','baseRev','baseKey','prevKey','det','syncedHash','lastPullAt','lastPushAt','stash','lost','unsent','conflict','pendingKey','pending','recovery'].forEach(k=>{if(s[k]!==undefined)_cl[k]=s[k];});}}catch(e){}
+  if(!_cl.dev){const c='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';let d='';for(let i=0;i<6;i++)d+=c[Math.floor(Math.random()*c.length)];_cl.dev=d;}
+  if(!_cl.det||typeof _cl.det!=='object')_cl.det={};if(!Array.isArray(_cl.pending))_cl.pending=[];if(_cl.pendingKey&&!_cl.pending.some(x=>x.key===_cl.pendingKey))_cl.pending.push({key:_cl.pendingKey,rev:parseInt(String(_cl.pendingKey).slice(0,6),10)||0,at:null});_cl.pendingKey=_cl.pending.length?_cl.pending[_cl.pending.length-1].key:null;}
+function _clPersist(){try{SS('inv_cloud',{dev:_cl.dev,baseRev:_cl.baseRev,baseKey:_cl.baseKey,prevKey:_cl.prevKey,det:_cl.det,syncedHash:_cl.syncedHash,lastPullAt:_cl.lastPullAt,lastPushAt:_cl.lastPushAt,stash:_cl.stash,lost:_cl.lost,unsent:_cl.unsent,conflict:_cl.conflict,pendingKey:_cl.pendingKey||null,pending:_cl.pending||[],recovery:_cl.recovery||null});}catch(e){}}
+function _clLog(m){try{_cl.log.unshift(new Date().toLocaleTimeString('ja-JP')+' '+m);_cl.log=_cl.log.slice(0,30);}catch(e){}}
+function _clNow(){return new Date().toISOString();}
+function _clAtKey(at){return String(at||'').replace(/[.#$\[\]\/]/g,'_');}
+// 明細キー = 保存時刻 + 内容の指紋（同じ _at で内容が違う明細を混同しない）
+function _clDetKey(d){return _clAtKey(d&&d._at)+'_'+_mdHash(_mdStable(d));}
+function _clErrMsg(e){const s=String((e&&e.message)||e||'');if(/timeout/i.test(s))return 'タイムアウト';if(/PERMISSION_DENIED|permission/i.test(s))return '権限エラー（クラウド側の設定を確認）';if(/auth/i.test(s))return '認証失敗';if(/network|offline|disconnect/i.test(s))return 'ネットワークエラー';return s.slice(0,120)||'不明なエラー';}
+// 共有データ（送信内容）。JSON を通して undefined を落とし、Firebase が拒否する値を含めない
+function _cloudPayload(){
+  // 基準月の手数料設定（投影値）は月別の保存値 feesMonthly に写してから、投影値そのものは共有データから外す（基準月の違いで版が進まないように）
+  try{if(typeof _feesKey==='function'&&typeof _feesSnap==='function'){if(!state.feesMonthly||typeof state.feesMonthly!=='object'||Array.isArray(state.feesMonthly))state.feesMonthly={};const k=_feesKey();if(!state.feesYM)state.feesYM=k;if(state.feesYM===k)state.feesMonthly[k]=_feesSnap();}}catch(e){}
+  const o={};_CL_KEYS.forEach(k=>{const v=state[k];if(v===undefined)return;o[k]=v;});
+  const p=JSON.parse(JSON.stringify(o));
+  ['sales_yafuoku','sales_mercari_direct','sales_rakuma','sales_priceter','sales_mercari','sales_yahoo'].forEach(k=>{if(Array.isArray(p[k]))p[k].forEach(r=>{if(r&&typeof r==='object')Object.keys(r).forEach(f=>{if(f.indexOf('__')===0)delete r[f];});});}); // 一時的な印（__mf など）は共有しない
+  Object.keys(_CL_FEE_PROJ).forEach(k=>{if(p[k]&&typeof p[k]==='object')_CL_FEE_PROJ[k].forEach(f=>{delete p[k][f];});});
+  // 月を開いただけで作られる「初期値のままの月別手数料」は情報を持たないので共有データから外す（閲覧だけで版が進まないように）
+  try{if(p.feesMonthly&&typeof p.feesMonthly==='object'){const def=_cloudStable({msAdSet:false,aCBSet:false,msAd:0,yPr:0,yCp:[],aPr:0,aCp:[],aCB:0,ykShip:0,aHp:0,aHpTh:0,aHpTg:0});Object.keys(p.feesMonthly).forEach(k=>{if(_cloudStable(p.feesMonthly[k])===def)delete p.feesMonthly[k];});}}catch(e){}
+  return p;
 }
+function _cloudStable(v){const rep=(k,x)=>{if(x&&typeof x==='object'&&!Array.isArray(x)){const o={};Object.keys(x).sort().forEach(kk=>{const y=x[kk];if(y===undefined||y===null)return;if(Array.isArray(y)&&y.length===0)return;if(y&&typeof y==='object'&&!Array.isArray(y)&&Object.keys(y).length===0)return;o[kk]=y;});return o;}return x;};return JSON.stringify(v,rep)||'';}
+function _cloudHash(p){return _mdHash(_cloudStable(p));}
+// 同期ハッシュ = 共有データ ＋ 各月の明細キー（明細だけが変わった場合も「未送信」として扱う）
+function _cloudDetMap(payload){const m={};((payload||state).monthlyData||[]).forEach(x=>{if(!x||!x.id)return;const d=_clLocalDetail(x.id);m[x.id]=d?_clDetKey(d):(_cl.det[x.id]||'');});return m;}
+function _cloudSyncHash(payload){payload=payload||_cloudPayload();return _cloudHash({p:payload,d:_cloudDetMap(payload)});}
+function _cloudCore(p){p=p||state;return (p.products||[]).length+(p.sales_priceter||[]).length+(p.sales_yahoo||[]).length+(p.sales_mercari||[]).length+(p.purchaseLog||[]).length+(p.monthlyData||[]).length;}
+async function _clAuth(){if(typeof _anonAuth==='function')return await _anonAuth();return true;}
+function _clTimeout(ms){return new Promise((_,r)=>setTimeout(()=>r(new Error('timeout')),ms));}
+async function _cloudGet(path,ms){return Promise.race([fbRoot.child(path).once('value').then(s=>s.val()),_clTimeout(ms||30000)]);}
+async function _clRetry(fn,tries){let last=null;for(let i=0;i<(tries||3);i++){try{return await fn();}catch(e){last=e;_clLog('再試行 '+(i+1)+': '+_clErrMsg(e));await new Promise(r=>setTimeout(r,1000*(i+1)));}}throw last;}
+function _clSetStatus(s){if(_cl.pending&&_cl.pending.length&&/^(同期済み|未送信あり)$/.test(s))s='未送信（確定の確認待ち）';if(_cl.recovery&&!/復旧未確認|受信中|送信中/.test(s))s='復旧未確認（送信停止）';_cl.status=s;try{if(typeof _cloudStatusRefresh==='function')_cloudStatusRefresh();}catch(e){}try{_cloudUiRefresh();}catch(e){}}
+// 同期状態が変わったとき、上部の表示・同期状態ページの表と操作ボタン・ダッシュボードの案内カードを同じ最新情報に更新する（描画だけ。保存・送信・版の更新は起こさない）
+let _clUiTimer=null;
+function _cloudUiRefresh(){clearTimeout(_clUiTimer);_clUiTimer=setTimeout(()=>{try{if(typeof document==='undefined')return;const pill=document.getElementById('cloud-status-pill');if(pill){const tmp=document.createElement('span');tmp.innerHTML=_cloudPillHtml();pill.replaceWith(tmp.firstElementChild||tmp);}
+  const pg=document.getElementById('page-cloud');if(pg&&state.page==='cloud'){pg.innerHTML=_cloudPageHtml();}
+  const wc=document.getElementById('cloud-warn-card');if(wc&&state.page!=='cloud'){const tmp=document.createElement('div');tmp.innerHTML=_cloudWarnCardHtml();wc.replaceWith(tmp.firstElementChild||tmp);}}catch(e){}},0);}
+window._cloudUiRefresh=_cloudUiRefresh;
+// ローカルの月次明細（採用する1つ）
+function _clLocalDetail(id){try{const key='inv_md_'+id;const r=_mdChoose(_mdCandidates(key,false));if(r&&r.pick&&r.pick._at)return r.pick;}catch(e){}return null;}
+// 退避（未送信変更・記録のない月の消失）: 共有データ全体＋明細を IndexedDB に保存し、概要を LS に残す
+async function _cloudStash(reason,payload,extraMonths,slot){
+  slot=slot||'stash';payload=payload||_cloudPayload();payload.monthlyData=Array.isArray(payload.monthlyData)?payload.monthlyData:[];const details={};
+  (payload.monthlyData||[]).forEach(m=>{const d=_clLocalDetail(m.id);if(d)details['inv_md_'+m.id]=d;});
+  (extraMonths||[]).forEach(m=>{if(!payload.monthlyData.some(x=>x.id===m.id))payload.monthlyData.push(m);const d=_clLocalDetail(m.id);if(d)details['inv_md_'+m.id]=d;});
+  const st={at:_clNow(),reason,baseRev:_cl.baseRev,payload,details,_syncCode:(typeof SYNC_CODE!=='undefined'?SYNC_CODE:null)};
+  let ok=false;try{await _idbSet('cloud_'+slot,st);const b=await _idbGet('cloud_'+slot);ok=!!(b&&b.at===st.at);}catch(e){ok=false;}
+  _cl[slot]={at:st.at,reason,months:(payload.monthlyData||[]).map(m=>m.year+'/'+m.month),core:_cloudCore(payload),ok};
+  _clPersist();_clLog('退避: '+reason+(ok?'':'（IndexedDB 保存失敗）'));
+  return ok;
+}
+async function _cloudStashExport(slot){
+  slot=slot||'stash';let st=null;try{st=await _idbGet('cloud_'+slot);}catch(e){}
+  if(!st){showBanner('退避データがありません','err');return;}
+  // 通常の復元（📂）で読める形式にする
+  const obj={_backupAt:st.at,_app:'cloud_stash',_reason:st.reason,_syncCode:st._syncCode||null,state:st.payload,details:st.details};
+  const blob=new Blob([JSON.stringify(obj)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);
+  a.download='未送信変更_退避_'+st.at.slice(0,19).replace(/[:T]/g,'')+'.json';a.click();showBanner('退避した変更をファイルに保存しました','ok');
+}
+async function _cloudStashDrop(slot){slot=slot||'stash';if(!confirm('退避した変更を削除しますか？\n（先に「退避した変更をファイルに保存」で控えを取ることをお勧めします）'))return;try{await _idbDel('cloud_'+slot);}catch(e){}_cl[slot]=null;if(!_cl.stash&&!_cl.lost)_cl.conflict=null;_clPersist();renderAll();}
+function _cloudConflictClear(){if(!confirm('競合の表示を消して送信を再開しますか？\n（退避した変更は残ります。クラウドの版とこのPCの版が違う場合は、送信時に再び競合として止まります）'))return;_cl.conflict=null;_clPersist();renderAll();}
+window._cloudConflictClear=_cloudConflictClear;
+window._cloudStashExport=_cloudStashExport;window._cloudStashDrop=_cloudStashDrop;
+// 明細のアップロード（不変: 既にあれば書かない）
+async function _cloudPutDetail(id,atKey,det){
+  const r=fbRoot.child('detail/'+id+'/'+atKey);
+  const v=JSON.parse(JSON.stringify(det));
+  const tr=await Promise.race([r.transaction(cur=>{if(cur!==null&&cur!==undefined)return;return v;}),_clTimeout(60000)]);
+  if(!tr||(!tr.committed&&!(tr.snapshot&&tr.snapshot.val())))throw new Error('明細 '+id+' を保存できません');
+  return true;
+}
+let _clPushTimer=null,_clRetryTimer=null;
+let _clPendingTr=null; // 応答待ちのまま残っている確定処理（トランザクション）。これが未完了の間は候補版を削除しない
+window._clTxTimeout=window._clTxTimeout||60000;
+function _cloudSchedulePush(){if(window._noCloud||!fbConnected||!fbRoot)return;clearTimeout(_clPushTimer);_clPushTimer=setTimeout(()=>{_cloudPush('save').catch(()=>{});},1500);}
+window._cloudSchedulePush=_cloudSchedulePush;
+// 結果不明の候補版（確定要求を送ったが応答を確認できなかった版）の扱い。クラウド側で確定／不成立を確認できるまで保留し、削除しない。
+//  ・meta がその候補版を指している → 確定していた: 自分の版として取り込む
+//  ・meta.rev が候補版の rev 以上で別の版 → 候補版はもう確定し得ない（確定は「現在の rev = 候補の rev − 1」のときだけ）: 候補版を削除
+//  ・meta.rev が候補版の rev 未満 → 元の要求が遅れて成立する可能性が残る: 保留（削除しない。再読込後・Promise が無くても同じ）
+let _clResolving=false;
+async function _clResolvePending(m){
+  if(!_cl.pending||!_cl.pending.length||_clResolving)return {adopted:false};
+  _clResolving=true;
+  try{
+    if(m===undefined){try{m=await _cloudGet('meta',30000);}catch(e){return {adopted:false,err:e};}}
+    const rev=(m&&typeof m.rev==='number')?m.rev:0;let adopted=false;const keep=[];
+    for(const p of _cl.pending){
+      if(m&&m.key===p.key){
+        let v=null;try{v=await _cloudGet('ver/'+p.key,60000);}catch(e){}
+        if(v&&v.state){const pp=_cl.prevKey;_cl.prevKey=_cl.baseKey;_cl.baseRev=m.rev;_cl.baseKey=p.key;_cl.det=v.det||{};_cl.syncedHash=m.hash||_cloudSyncHash(_cloudPayload());_cl.lastPushAt=_clNow();_cl.unsent=(_cl.syncedHash!==_cloudSyncHash(_cloudPayload()));_cl.lastErr=null;_cl.empty=false;SS('inv_cloud_had_data',1);_clLog('遅れて確定した候補版を取り込み: 版 '+m.rev);adopted=true;if(pp&&pp!==p.key&&pp!==_cl.prevKey)fbRoot.child('ver/'+pp).remove().catch(()=>{});}
+        else keep.push(p); // 版ノードが読めない: 次回に再確認
+      }
+      else if(rev>=p.rev){try{await fbRoot.child('ver/'+p.key).remove();_clLog('候補版は不成立が確定（別の版 '+rev+' が確定済み）: 削除 '+p.key);}catch(e){keep.push(p);}}
+      else keep.push(p); // 保留
+    }
+    _cl.pending=keep;_cl.pendingKey=keep.length?keep[keep.length-1].key:null;_clPersist();
+    return {adopted};
+  }finally{_clResolving=false;}
+}
+window._clResolvePending=_clResolvePending;
+async function _cloudPush(reason){
+  _clLoad();
+  if(!fbConnected||!fbRoot)return {ok:false,err:'offline'};
+  if(window._noCloud)return {ok:false,err:'nocloud'};
+  if(_cl.pushing){_cl.pushAgain=true;return {ok:false,err:'busy'};}
+  const payload=_cloudPayload();const hash=_cloudSyncHash(payload);
+  if(hash===_cl.syncedHash&&_cl.baseRev>0){_cl.unsent=false;_clPersist();_clSetStatus('同期済み');return {ok:true,noop:true};}
+  if(!_cl.pulled){_cl.unsent=true;_clPersist();_clSetStatus('受信待ち（送信保留）');return {ok:false,err:'notpulled'};}
+  if(_cl.recovery){_cl.unsent=true;_clPersist();_clSetStatus('復旧未確認（送信停止）');return {ok:false,err:'recovery'};}
+  if(_cl.conflict||_cl.held){_cl.unsent=true;_clPersist();_clSetStatus('競合あり（送信停止）');return {ok:false,err:'conflict'};}
+  if(_cl.empty&&_cl.baseRev===0&&reason!=='init'){_cl.unsent=true;_clPersist();_clSetStatus('共有データ未登録（初版登録が必要）');return {ok:false,err:'noversion'};}
+  // データ消失ガード: ローカルが空で、同期済みの版に実データがあるときは送らない
+  if(_cloudCore(payload)===0&&(_cl.baseRev>0||LS('inv_cloud_had_data'))){_clLog('送信中止: ローカルが空');try{showBanner('⚠ データが空のため、クラウドへの送信を中止しました（既存データ保護）','err');}catch(e){}return {ok:false,err:'empty'};}
+  _cl.pushing=true;_cl.unsent=true;_clSetStatus('送信中…');
+  const now=_clNow();
+  const n=_cl.baseRev+1;const key=String(n).padStart(6,'0')+'_'+_cl.dev+'_'+Date.now().toString(36);
+  // 送信成功として取り込む（確定応答が遅れてタイムアウトした後に meta で確定を確認した場合も同じ経路）
+  const adopt=(k,rev,det,h)=>{const pp=_cl.prevKey;_cl.prevKey=_cl.baseKey;_cl.baseRev=rev;_cl.baseKey=k;_cl.det=det;_cl.syncedHash=h;_cl.lastPushAt=_clNow();_cl.unsent=(h!==_cloudSyncHash(_cloudPayload()));_cl.lastErr=null;_cl.empty=false;_cl.pending=(_cl.pending||[]).filter(x=>x.key!==k);_cl.pendingKey=_cl.pending.length?_cl.pending[_cl.pending.length-1].key:null;
+    SS('inv_cloud_had_data',1);_clPersist();_clLog('送信成功: 版 '+rev);_clSetStatus(_cl.unsent?'未送信あり':'同期済み');
+    if(pp&&pp!==k&&pp!==_cl.prevKey)fbRoot.child('ver/'+pp).remove().catch(()=>{}); // 2つ前の版は削除（有効な版・直前の版はルールでも削除不可）
+    return {ok:true,rev};};
+  // 版ノードを消してよいのは「meta がその版を指していない」と確認できたときだけ（確定応答の遅延で実は有効な版になっている可能性があるため、不明なら消さない）
+  const dropIfInactive=async(k)=>{try{const m=await _cloudGet('meta',15000);if(m&&(m.key===k||m.prevKey===k))return false;await fbRoot.child('ver/'+k).remove();return true;}catch(e){return false;}};
+  try{
+    if(!(await _clAuth()))throw new Error('auth');
+    // 0. 結果不明の候補版があれば、クラウド側で確定／不成立を確認する（確認できないものは保留のまま。削除はしない）
+    if(_cl.pending&&_cl.pending.length){
+      if(_clPendingTr)throw new Error('前回の送信の確定処理がまだ完了していません（完了を待っています）'); // 元の確定処理がこのページ内で未完了
+      const r0=await _clResolvePending(undefined);if(r0.err)throw new Error('前回の送信結果を確認できません（'+_clErrMsg(r0.err)+'）');
+      if(r0.adopted){_clSetStatus(_cl.unsent?'未送信あり':'同期済み');if(!_cl.unsent)return {ok:true,rev:_cl.baseRev,adopted:true};/* 未送信がさらにあれば続けて送る */}
+      // 保留中の候補版が残っていても送信は続ける（比較交換があるため二重確定にはならない。候補版が後から成立した場合は競合として検出し、取り込む）
+    }
+    // 1. 明細（版の確定前に全部置く）
+    const det={};
+    for(const m of (payload.monthlyData||[])){
+      const d=_clLocalDetail(m.id);
+      if(d){const ak=_clDetKey(d);if(_cl.det[m.id]!==ak){await _cloudPutDetail(m.id,ak,d);}det[m.id]=ak;}
+      else if(_cl.det[m.id])det[m.id]=_cl.det[m.id]; // ローカルに明細が無い月はクラウドの参照を維持
+    }
+    // 2. 版（不変ノード）
+    const n2=_cl.baseRev+1,key2=(n2===n)?key:String(n2).padStart(6,'0')+'_'+_cl.dev+'_'+Date.now().toString(36);
+    await Promise.race([fbRoot.child('ver/'+key2).set({rev:n2,at:now,by:_cl.dev,app:APP_VER,state:payload,det}),_clTimeout(60000)]);
+    // 3. 確定（比較交換）: 取得時の版が今も有効なときだけ rev を進める。応答待ちの間は pendingKey を記録（応答が遅れてタイムアウトしても版ノードを消さない）
+    const base=_cl.baseRev;let seen=null;_cl.pending=(_cl.pending||[]).concat([{key:key2,rev:n2,at:now}]);_cl.pendingKey=key2;_clPersist();
+    const trP=fbRoot.child('meta').transaction(cur=>{const r=(cur&&typeof cur.rev==='number')?cur.rev:0;seen=r;if(r!==base)return;return {rev:n2,key:key2,at:now,by:_cl.dev,app:APP_VER,hash,prevKey:_cl.baseKey||null};});
+    _clPendingTr=trP;trP.then(()=>{},()=>{if(_clPendingTr===trP)_clPendingTr=null;}); // 後処理（成立／不成立の取り込み）はタイムアウトしたときだけ登録する（通常の成功時に成功処理が二重に走らないように）
+    let timedOut=false;
+    const tr=await Promise.race([trP,_clTimeout(window._clTxTimeout).catch(()=>{timedOut=true;return null;})]);
+    if(timedOut){ // 応答待ちがタイムアウト: 元の確定処理が後で成立／不成立したときの後処理を登録し（成功処理はそこで1回だけ）、ここでは失敗として扱う
+      trP.then(async r=>{if(_clPendingTr===trP)_clPendingTr=null;if(!(_cl.pending||[]).some(x=>x.key===key2))return;const m=r&&r.snapshot?r.snapshot.val():null;
+          if(r&&r.committed&&m&&m.key===key2){adopt(key2,n2,det,hash);_clLog('遅れて確定: 版 '+n2);renderAll();}
+          else{await _clResolvePending(m);if(!(_cl.pending||[]).some(x=>x.key===key2)){_clSetStatus(_cl.unsent?'未送信（送信失敗）':'同期済み');}renderAll();}
+        },()=>{if(_clPendingTr===trP)_clPendingTr=null;}).catch(()=>{});
+      throw new Error('timeout');
+    }
+    _clPendingTr=null;
+    if(!tr||!tr.committed){
+      const m=tr&&tr.snapshot?tr.snapshot.val():null;
+      if(m&&m.key===key2)return adopt(key2,n2,det,hash); // 実際には確定していた
+      // 不成立（サーバーで評価され中止）: この候補版は削除。別の保留中の候補版が遅れて成立していた場合はそれを取り込み、改めて送信する
+      _cl.pending=(_cl.pending||[]).filter(x=>x.key!==key2);_cl.pendingKey=_cl.pending.length?_cl.pending[_cl.pending.length-1].key:null;_clPersist();
+      await dropIfInactive(key2);
+      const r1=await _clResolvePending(m);
+      if(r1.adopted){_clLog('保留中の候補版が成立していたため取り込み、送信をやり直します');_cl.pushAgain=true;return {ok:false,err:'retry'};}
+      await _cloudStash('クラウドが別のPCで更新されています（このPCの版 '+base+' → クラウドの版 '+(seen===null?'?':seen)+'）',payload);
+      _cl.conflict={at:now,reason:'クラウドが別のPCで更新されています（このPCの版 '+base+' → クラウドの版 '+(seen===null?'?':seen)+'）。送信を止め、このPCの未送信の変更を退避しました。'};
+      _cl.lastErr=null;_clPersist();_clSetStatus('競合あり（送信停止）');
+      try{showBanner('⚠ クラウドが別のPCで更新されているため送信を止めました。未送信の変更は退避しました（☁ 同期状態 で確認）','err');}catch(e){}
+      renderAll();return {ok:false,err:'conflict'};
+    }
+    const resOk=adopt(key2,n2,det,hash);
+    if(_cl.pending&&_cl.pending.length){try{await _clResolvePending(tr.snapshot?tr.snapshot.val():undefined);}catch(e){}} // 版が進んだので、もう成立し得ない古い候補版を片付ける
+    return resOk;
+  }catch(e){
+    _cl.lastErr='送信失敗: '+_clErrMsg(e);_cl.unsent=true;_clLog(_cl.lastErr);
+    // 確定応答だけが遅れた可能性: meta で確定／不成立を確認できたものだけ処理し、確認できない候補版は削除せず保留する
+    if(_cl.pending&&_cl.pending.length){try{const r2=await _clResolvePending(undefined);if(r2.adopted){_clPersist();_clSetStatus(_cl.unsent?'未送信あり':'同期済み');return {ok:true,rev:_cl.baseRev,adopted:true};}if(_cl.pending.length)_clLog('確定応答待ち: 候補版はクラウド側で確定／不成立を確認できるまで残す');}catch(e3){_clLog('確定の確認待ち: '+_clErrMsg(e3));}}
+    _clPersist();_clSetStatus(_cl.pendingKey?'未送信（確定の確認待ち）':'未送信（送信失敗）');
+    try{showBanner('⚠ クラウドへ保存できませんでした（'+_clErrMsg(e)+'）。変更はこのPCに保存され「未送信」です。接続後に再送します','err');}catch(e4){}
+    clearTimeout(_clRetryTimer);_clRetryTimer=setTimeout(()=>{_cloudPush('retry').catch(()=>{});},30000);
+    return {ok:false,err:_clErrMsg(e)};
+  }finally{_cl.pushing=false;if(_cl.pushAgain){_cl.pushAgain=false;_cloudSchedulePush();}}
+}
+window._cloudPush=_cloudPush;
+// 受信: meta → 版 → 明細（全部取得してから反映）。未送信の変更があるときは黙って消さず、保留して案内する（allowStash で退避→反映）
+async function _cloudPull(opts){
+  opts=opts||{};_clLoad();
+  if(!fbConnected||!fbRoot){_cl.lastErr='クラウド未接続';_clSetStatus('未接続');return {ok:false,err:'offline'};}
+  if(_cl.pulling)return {ok:false,err:'busy'};
+  _cl.pulling=true;_clSetStatus('受信中…');
+  try{
+    if(!(await _clAuth()))throw new Error('auth');
+    let meta=await _clRetry(()=>_cloudGet('meta',30000),3);
+    const now=_clNow();
+    if(_cl.pending&&_cl.pending.length){const r0=await _clResolvePending(meta);if(r0.adopted){try{meta=await _cloudGet('meta',30000);}catch(e){}}} // 候補版の確定／不成立はクラウド側の状態だけで判定できるため、ページ内の確定処理が未完了でも行う
+    if(!meta||typeof meta.rev!=='number'||!meta.key){
+      _cl.empty=true;_cl.pulled=true;_cl.lastPullAt=now;_cl.lastErr=null;
+      try{const old=await Promise.race([fbRef.child('state/monthlyData').once('value').then(s=>s.val()),_clTimeout(10000)]);const oldLm=await Promise.race([fbRef.child('state/_lastModified').once('value').then(s=>s.val()),_clTimeout(10000)]);
+        _cl.oldInfo={months:(Array.isArray(old)?old:Object.values(old||{})).filter(Boolean).map(m=>m.year+'/'+m.month),at:oldLm?new Date(oldLm).toLocaleString('ja-JP'):null};}catch(e){_cl.oldInfo=null;}
+      _clPersist();_clSetStatus(_cl.baseRev>0?'クラウドに版がありません':'共有データ未登録（初版登録が必要）');renderAll();return {ok:true,empty:true};
+    }
+    _cl.empty=false;
+    if(meta.rev===_cl.baseRev&&meta.key===_cl.baseKey){_cl.pulled=true;_cl.lastPullAt=now;_cl.lastErr=null;_clPersist();_clSetStatus(_cl.unsent?'未送信あり':'同期済み');if(_cl.unsent&&!_cl.conflict&&!_cl.held)_cloudSchedulePush();return {ok:true,same:true};}
+    // 版の取得（取得中に版が進んだら取り直す）
+    let ver=null;
+    for(let i=0;i<3;i++){ver=await _clRetry(()=>_cloudGet('ver/'+meta.key,60000),2);const m2=await _clRetry(()=>_cloudGet('meta',30000),2);if(m2&&m2.key===meta.key)break;meta=m2;ver=null;}
+    if(!ver||!ver.state||typeof ver.state!=='object')throw new Error('版データを取得できません');
+    // 明細（版が参照する全部）
+    const dets={};
+    for(const [id,ak] of Object.entries(ver.det||{})){if(!ak)continue;const loc=_clLocalDetail(id);if(loc&&_clDetKey(loc)===ak)continue;const d=await _clRetry(()=>_cloudGet('detail/'+id+'/'+ak,60000),2);if(!d||typeof d!=='object')throw new Error('明細（'+id+'）を取得できません');dets[id]=d;}
+    // 未送信の変更の有無（同期済みハッシュと違う／新方式で一度も同期していないのに実データがある）
+    const curPayload=_cloudPayload();const curHash=_cloudSyncHash(curPayload);
+    const unsent=(_cl.syncedHash?curHash!==_cl.syncedHash:_cloudCore(curPayload)>0);
+    if(unsent&&!opts.allowStash){
+      _cl.held={rev:meta.rev,at:now,reason:_cl.syncedHash?'このPCに未送信の変更があります':'このPCには新方式で同期する前のデータがあります'};
+      _cl.pulled=true;_cl.lastPullAt=now;_cl.lastErr=null;_clPersist();_clSetStatus('最新版を保留中（未送信の変更あり）');
+      try{showBanner('⚠ クラウドに新しい版（版 '+meta.rev+'）がありますが、このPCに未送信の変更があるため適用していません。☁ 同期状態 で退避してから取得してください','err');}catch(e){}
+      renderAll();return {ok:true,held:true};
+    }
+    if(unsent){await _cloudStash(_cl.syncedHash?'最新版（版 '+meta.rev+'）の取得前に未送信の変更を退避':'新方式への切替時に、このPCの旧データを退避',curPayload);}
+    _cl.held=null;_cl.conflict=null;
+    await _cloudApply(meta,ver,dets); // 記録のない月の消失があれば _cloudApply が conflict を立てる
+    _cl.lastPullAt=now;_cl.lastErr=null;_cl.pulled=true;_clPersist();_clLog('受信成功: 版 '+meta.rev);_clSetStatus(_cl.conflict?'競合あり（送信停止）':'同期済み');
+    renderAll();return {ok:true,rev:meta.rev};
+  }catch(e){
+    _cl.lastErr='受信失敗: '+_clErrMsg(e);_clLog(_cl.lastErr);_clSetStatus(_cl.recovery?'復旧未確認（送信停止）':'受信失敗（このPCの保存データを表示中）');
+    try{showBanner('⚠ クラウドから取得できませんでした（'+_clErrMsg(e)+'）。このPCに保存されているデータを表示中です','err');}catch(e2){}
+    renderAll();return {ok:false,err:_clErrMsg(e)};
+  }finally{_cl.pulling=false;}
+}
+window._cloudPull=_cloudPull;
+// 版をローカルに反映（明細→合計の順。明細の保存に失敗したら合計も反映しない）
+async function _cloudApply(meta,ver,dets){
+  // 適用前の自動退避（同期事故からの復旧用・従来どおり）
+  try{if(_cloudCore(state)>0){const _snap={};Object.keys(state).forEach(k=>{if(k.charAt(0)!=='_')_snap[k]=state[k];});await _idbSet('presync_backup',{at:_clNow(),data:_snap});}}catch(e){}
+  const cs=ver.state;
+  // 明細の反映は「全部成功」か「全部元どおり」のどちらかにする（複数月の途中で失敗しても、合計と明細が旧版のまま一致するように）
+  const prevDet={};const written=[];const deleted=[];
+  for(const id of Object.keys(dets||{})){const cur=_clLocalDetail(id);prevDet[id]=cur?JSON.parse(JSON.stringify(cur)):null;}
+  const rollbackDetails=async()=>{const bad=[];for(const id of written.concat(deleted)){const key='inv_md_'+id;try{if(prevDet[id]){const r=await _mdDetailSave(key,{...prevDet[id]});const back=_clLocalDetail(id);if(!(r&&r.ok&&back&&back._at===prevDet[id]._at&&_mdDetailSig(back)===_mdDetailSig(prevDet[id])))bad.push(id);}else{try{localStorage.removeItem(_LSP+key);}catch(e){}if(window._idbCache)delete window._idbCache[key];if(window._mdCache)delete window._mdCache[key];if(window._mdUnsaved)delete window._mdUnsaved[key];try{await _idbDel(_mdIdbKey(key));}catch(e){}if(_clLocalDetail(id))bad.push(id);}}catch(e){bad.push(id);}}return bad;};
+  const setRecovery=(months,reason)=>{_cl.recovery={at:_clNow(),months,reason};_clPersist();_clLog('復旧未確認: '+reason);_clSetStatus('復旧未確認（送信停止）');try{showBanner('⚠ クラウド版の反映に失敗し、元に戻す処理も確認できませんでした（復旧未確認）。送信を停止します。☁ 同期状態 を確認してください','err');}catch(e){}};
+  window._clPhase='receive-details';_clLog('受信: 版 '+meta.rev+' の反映を開始（明細 '+Object.keys(dets||{}).length+'件）');
+  for(const [id,d] of Object.entries(dets||{})){
+    let r=null;try{r=await _mdDetailSave('inv_md_'+id,{...d});}catch(e){r=null;}
+    const back=r&&r.ok?_clLocalDetail(id):null;
+    if(!(back&&back._at===d._at&&_mdDetailSig(back)===_mdDetailSig(d))){
+      written.push(id);_clLog('受信: 明細（'+id+'）の保存に失敗 → 書いた明細を元に戻す');window._clPhase='rollback-details';const bad=await rollbackDetails();window._clPhase=null;_clLog('復旧: 明細の書き戻し '+(bad.length?('失敗（'+bad.join('・')+'）'):'成功'));
+      if(bad.length)setRecovery(bad,'明細（'+id+'）の保存に失敗し、月 '+bad.join('・')+' の明細を元に戻せたことを確認できません');
+      throw new Error('明細（'+id+'）をこのPCに保存できません'+(bad.length?'（復旧未確認）':'（元の状態に戻しました）'));
+    }
+    written.push(id);_clLog('受信: 明細（'+id+'）を保存');
+  }
+  const prevPayload=_cloudPayload();const prevMonthly=JSON.parse(JSON.stringify(state.monthlyData||[]));const prevCl={baseRev:_cl.baseRev,baseKey:_cl.baseKey,prevKey:_cl.prevKey,det:_cl.det,syncedHash:_cl.syncedHash,unsent:_cl.unsent};
+  // 記録のない月の消失: ローカルにあってクラウド版に無く、削除記録も無い月は退避して案内（自動で解決しない）
+  const cloudIds=new Set((cs.monthlyData||[]).map(m=>m&&m.id).filter(Boolean));const delRec=cs.monthlyDeleted||{};
+  const lost=(state.monthlyData||[]).filter(m=>m&&!cloudIds.has(m.id)&&!delRec[m.id]);
+  if(lost.length){await _cloudStash('クラウド版に無く削除記録も無い月（'+lost.map(m=>m.year+'/'+m.month).join('・')+'）を退避',null,lost,'lost');}
+  if(lost.length)_cl.conflict={at:_clNow(),reason:'クラウド版（版 '+meta.rev+'）に無く、削除記録も無い月があります: '+lost.map(m=>m.year+'/'+m.month).join('・')+'。このPCの該当データは退避しました'};
+  const _ARR=['products','unlisted','removed','amazon_fba','amazon_self','mercari','yahoo','returns','sales_priceter','sales_mercari','sales_yahoo','mercari_orders','monthlyData','purchaseLog','_manualPending','sales_yafuoku','sales_mercari_direct','sales_rakuma','manualHist','manualInv','customChannels','sheets','reimbursements','creditCards','loans','expenseAccounts','reimbursedSkus','mercariFiles'];
+  const _OBJ=['nai','lastUpload','pendingShip','removedPending','sales_custom','mePreOverrides','costFix','dupDecisions','mdCancelConf','meSkuFix','mePreCxRes','feesMonthly','feesSet','cxDupDec','monthlyTasks','yahooOrderTimes','monthlyDeleted','setupDone','openingInv','_detectedColors'];
+  // クラウド版にあるキーは置き換え。無いキーは、配列・連想配列なら「空」（Firebase は空を保存しない）、それ以外（設定値）はこのPCの値を保持
+  _CL_KEYS.forEach(k=>{if(cs[k]!==undefined)state[k]=cs[k];else if(_ARR.includes(k))state[k]=[];else if(_OBJ.includes(k))state[k]={};});
+  state.monthlyData=Array.isArray(cs.monthlyData)?cs.monthlyData.filter(Boolean):[];
+  // 削除記録のある月のローカル明細を消す（復旧対象に含める: 合計の保存に失敗したら元に戻す）
+  for(const id of Object.keys(delRec)){if(cloudIds.has(id))continue;const cur=_clLocalDetail(id);if(!cur)continue;prevDet[id]=JSON.parse(JSON.stringify(cur));deleted.push(id);
+    try{localStorage.removeItem(_LSP+'inv_md_'+id);if(window._idbCache)delete window._idbCache['inv_md_'+id];if(window._mdCache)delete window._mdCache['inv_md_'+id];if(window._mdUnsaved)delete window._mdUnsaved['inv_md_'+id];try{await _idbDel(_mdIdbKey('inv_md_'+id));}catch(e){}}catch(e){}}
+  // 型の補正（Firebase は空配列・空オブジェクト・null を保存しない）
+  _ARR.forEach(k=>{if(!Array.isArray(state[k]))state[k]=Object.values(state[k]||{});});
+  _OBJ.forEach(k=>{if(!state[k]||typeof state[k]!=='object'||Array.isArray(state[k]))state[k]={};});
+  if(!state.yahoo_fees||typeof state.yahoo_fees!=='object')state.yahoo_fees={commission:6.5,pr_ad:0,coupons:[]};
+  if(!state.auction_fees||typeof state.auction_fees!=='object')state.auction_fees={commission:7.7,pr_ad:0,high_price_rate:0,high_price_threshold:0,high_price_target:0,coupons:[]};
+  if(!state.colorConfig||typeof state.colorConfig!=='object')state.colorConfig={normal:{white:1},titles:{}};if(!state.colorConfig.titles)state.colorConfig.titles={};if(!state.colorConfig.normal)state.colorConfig.normal={white:1};if(state.colorConfig.normal.white===undefined)state.colorConfig.normal.white=1;
+  if(!state.expenses||typeof state.expenses!=='object')state.expenses={fixed:[],monthly:{}};
+  // 基準月の手数料設定を、共有された月別の保存値からこのPCの基準月で再投影する
+  try{const k=_feesKey();if(!state.feesMonthly||typeof state.feesMonthly!=='object')state.feesMonthly={};_feesApply(state.feesMonthly[k]||{});state.feesYM=k;}catch(e){}
+  try{migrateExpAccounts();}catch(e){}
+  if(state.sheets.length>0)state.mode='auto';
+  try{_recoverDetectedColors();}catch(e){}
+  if(_cloudCore(state)>0)SS('inv_cloud_had_data',1);
+  _cl.baseRev=meta.rev;_cl.baseKey=meta.key;_cl.prevKey=meta.prevKey||null;_cl.det=ver.det||{};
+  _cl.syncedHash=_cloudSyncHash(_cloudPayload());_cl.unsent=false;_clPersist();
+  window._fbPulled=true;
+  // 合計（monthlyData など）のローカル保存。保存できたことを読み返して確認し、できなければ明細も合計も旧版へ戻す
+  window._clPhase='save-totals';
+  let okSave=false;
+  try{window._noCloud=true;save();window._noCloud=false;
+    const fails=(window._ssFailures||[]);
+    if(fails.indexOf('inv_monthly')>=0){const ov=await _idbGet('lsov_'+_LSP+'inv_monthly');okSave=!!(ov&&JSON.stringify(ov)===JSON.stringify(state.monthlyData));}
+    else{const back=(()=>{try{return JSON.parse(localStorage.getItem(_LSP+'inv_monthly'));}catch(e){return null;}})();okSave=!!(back&&JSON.stringify(back)===JSON.stringify(state.monthlyData));}
+  }catch(e){okSave=false;}finally{window._noCloud=false;}
+  _clLog('受信: 合計（monthlyData）の保存 '+(okSave?'成功':'失敗'));
+  if(!okSave){
+    window._clPhase='rollback-details';const bad=await rollbackDetails();window._clPhase=null;_clLog('復旧: 明細の書き戻し '+(bad.length?('失敗（'+bad.join('・')+'）'):'成功'));
+    let okBack=false;
+    try{_CL_KEYS.forEach(k=>{if(prevPayload[k]!==undefined)state[k]=prevPayload[k];});state.monthlyData=prevMonthly;Object.assign(_cl,prevCl);
+      window._noCloud=true;save();window._noCloud=false;const back=(()=>{try{return JSON.parse(localStorage.getItem(_LSP+'inv_monthly'));}catch(e){return null;}})();okBack=!!(back&&JSON.stringify(back)===JSON.stringify(prevMonthly))&&!bad.length;}catch(e){okBack=false;}finally{window._noCloud=false;}
+    _clLog('復旧: 合計の書き戻し '+(okBack?'成功（元の状態に戻しました）':'失敗'));
+    if(!okBack)setRecovery(bad.length?bad:(prevMonthly.map(m=>m.id)),'合計の保存に失敗し、元に戻せたことを確認できません');
+    _clPersist();window._clPhase=null;
+    throw new Error('合計をこのPCに保存できません'+(okBack?'（元の状態に戻しました）':'（復旧未確認）'));
+  }
+  _cl.recovery=null;_clPersist();window._clPhase=null;_clLog('受信: 版 '+meta.rev+' の反映完了');
+}
+function _cloudRecoveryClear(){if(!confirm('通常は「未送信の変更を退避して最新版を取得」で復旧してください（受信・保存が成功すると送信停止は自動で解除されます）。\n\nそれでも復帰できない場合だけ、月次分析で保存済み月の合計と明細が正しいことを確認したうえで、送信停止を解除します。解除しますか？'))return;_cl.recovery=null;_clPersist();renderAll();}
+window._cloudRecoveryClear=_cloudRecoveryClear;
+// 初版の登録（最初に入力したメインPCで、バックアップを取ってから）
+async function _cloudInitFirst(){
+  if(!fbConnected||!fbRoot){showBanner('クラウドに接続していません','err');return;}
+  if(!_cl.pulled||!_cl.empty){showBanner('クラウドに版が既にあります。「最新データを取得」を使ってください','err');return;}
+  const p=_cloudPayload();const months=(p.monthlyData||[]).map(m=>m.year+'/'+m.month);
+  const msg='このPCのデータを共有データの初版（版1）として登録します。\n\n保存済み月次: '+(months.length?months.join('・'):'なし')+'\n登録SKU '+(p.products||[]).length+'件 / 売上行 '+((p.sales_priceter||[]).length+(p.sales_mercari||[]).length+(p.sales_yahoo||[]).length)+'件 / 仕入 '+(p.purchaseLog||[]).length+'件\n\n'+(_cl.oldInfo?'（参考）旧方式のクラウドにある保存済み月次: '+(_cl.oldInfo.months.length?_cl.oldInfo.months.join('・'):'なし')+(_cl.oldInfo.at?'（最終更新 '+_cl.oldInfo.at+'）':'')+'\n\n':'')+'登録前にバックアップファイルを保存します。最初に入力したメインPCで、保存済み月次が揃っていることを確認してから OK を押してください。';
+  if(!confirm(msg))return;
+  try{await exportBackup();}catch(e){if(!confirm('バックアップの保存に失敗しました。続行しますか？'))return;}
+  _cl.baseRev=0;_cl.baseKey=null;_cl.prevKey=null;_cl.det={};_cl.syncedHash=null;_cl.held=null;_cl.conflict=null;_clPersist();
+  const r=await _cloudPush('init');
+  if(r&&r.ok){showBanner('共有データの初版（版1）を登録しました。他のPCでは「最新データを取得」を押してください','ok');}
+  renderAll();
+}
+window._cloudInitFirst=_cloudInitFirst;
+async function _cloudPullManual(){const r=await _cloudPull({});if(r&&r.err==='busy'){showBanner('受信処理が進行中です。数秒待ってからもう一度押してください','err');return;}if(r&&r.ok&&!r.held&&!r.empty)showBanner(r.same?'クラウドは最新です（版 '+_cl.baseRev+'）':'最新データ（版 '+r.rev+'）を取得しました','ok');renderAll();}
+async function _cloudPullStash(){if(!confirm('このPCの未送信の変更を退避してから、クラウドの最新版を取得します。\n退避した変更は「☁ 同期状態」からファイルに保存できます。よろしいですか？'))return;const r=await _cloudPull({allowStash:true});if(r&&r.err==='busy'){showBanner('受信処理が進行中です。数秒待ってからもう一度押してください','err');return;}if(r&&r.ok&&!r.held)showBanner('未送信の変更を退避し、最新データ（版 '+(r.rev||_cl.baseRev)+'）を取得しました','ok');renderAll();}
+async function _cloudPushManual(){const r=await _cloudPush('manual');if(r&&r.ok)showBanner(r.noop?'送信する変更はありません（同期済み）':'クラウドへ送信しました（版 '+r.rev+'）','ok');renderAll();}
+window._cloudPullManual=_cloudPullManual;window._cloudPullStash=_cloudPullStash;window._cloudPushManual=_cloudPushManual;
+// クラウド設定（ルール）の確認: 旧経路への書込と、版を飛ばした書込が拒否されるかを確認用コードで試す
+async function _cloudRulesCheck(){
+  // クラウド設定（ルール）の確認: 「権限で拒否された（PERMISSION_DENIED）」ときだけ合格。タイムアウト・認証失敗・通信エラーは判定不能として扱う
+  if(!fbConnected||!fbRoot){showBanner('クラウドに接続していません','err');return;}
+  const res=[];const code='ZZCHECK'+Date.now().toString(36).toUpperCase();
+  const denied=e=>/PERMISSION_DENIED|permission[_ ]denied/i.test(String((e&&(e.code||e.message))||e||''));
+  const judge=(label,e)=>{if(denied(e))res.push('✓ '+label+'は拒否されます');else res.push('？ '+label+'の判定不能（'+_clErrMsg(e)+'）');};
+  try{
+    if(!(await _clAuth())){res.push('？ 認証に失敗したため判定不能');_cl.rulesCheck={at:_clNow(),res};renderAll();return;}
+    try{await Promise.race([fbRef.child('state').update({_rulescheck:1}),_clTimeout(15000)]);res.push('✗ 旧経路（'+fbRef.toString().replace(/^https?:\/\/[^/]+\//,'')+'）への書込が許可されています → 旧版から上書きできる状態です。ルールを更新してください');try{await fbRef.child('state/_rulescheck').remove();}catch(e){}}catch(e){judge('旧経路への書込',e);}
+    const root=fbRoot.parent?fbRoot.parent.child(code):null;
+    if(root){try{await Promise.race([root.child('meta').set({rev:5,key:'x',at:_clNow()}),_clTimeout(15000)]);res.push('✗ 版番号を飛ばした書込が許可されています → ルールを更新してください');try{await root.remove();}catch(e){}}catch(e){judge('版番号を飛ばした書込',e);}}
+  }catch(e){res.push('？ 確認できません（'+_clErrMsg(e)+'）');}
+  _cl.rulesCheck={at:_clNow(),res};renderAll();
+}
+window._cloudRulesCheck=_cloudRulesCheck;
+// 起動: 受信 → 未送信があれば送信。meta の変化を監視して自動受信（未送信があるときは保留して案内）
+let _clMetaWatch=false;
+async function _cloudBoot(){
+  _clLoad();
+  if(!fbConnected||!fbRoot){_clSetStatus('未接続（このPCの保存データのみ）');return;}
+  const r=await _cloudPull({});
+  if(r&&r.ok&&!r.empty&&!r.held&&!_cl.conflict){if(_cl.unsent||_cl.syncedHash!==_cloudSyncHash(_cloudPayload()))_cloudSchedulePush();}
+  try{if(!_clMetaWatch){_clMetaWatch=true;fbRoot.child('meta').on('value',s=>{try{const m=s.val();if(!m||typeof m.rev!=='number')return;if(m.rev===_cl.baseRev&&m.key===_cl.baseKey)return;if(_cl.pushing||_cl.pulling)return;_cloudPull({}).catch(()=>{});}catch(e){}});}}catch(e){}
+  try{window.addEventListener('online',()=>{_cloudPull({}).then(x=>{if(x&&x.ok&&!x.held&&!_cl.conflict&&_cl.unsent)_cloudSchedulePush();}).catch(()=>{});});}catch(e){}
+}
+// 同期状態の表示
+function _cloudStatusRefresh(){try{const el=document.getElementById('cloud-status-pill');if(el)el.textContent='☁ '+_cl.status;}catch(e){}}
+function _cloudPillHtml(){
+  const bad=_cl.conflict||_cl.held||_cl.recovery||/失敗|競合|未送信|保留|未登録|復旧/.test(_cl.status);
+  const col=!fbConnected?'var(--warn)':(bad?'var(--danger)':'var(--ok)');
+  return `<span id="cloud-status-pill" style="color:${col};cursor:pointer;text-decoration:underline" onclick="showPage('cloud')" title="クリックで同期状態を開く">☁ ${esc(_cl.status)}</span>`;
+}
+function _cloudWarnCardHtml(onPage){
+  if(!fbConnected)return '<div id="cloud-warn-card"></div>';
+  const items=[];
+  if(_cl.recovery)items.push('復旧未確認: '+_cl.recovery.reason+'（対象: '+(_cl.recovery.months||[]).join('・')+'）。送信を停止しています。送信停止のまま「未送信の変更を退避して最新版を取得」で復旧してください（受信・保存の成功で解除されます）');
+  if(_cl.conflict)items.push('競合: '+_cl.conflict.reason);
+  if(_cl.held)items.push('クラウドに新しい版（版 '+_cl.held.rev+'）があります。'+_cl.held.reason+'ため適用していません');
+  if(_cl.lastErr)items.push(_cl.lastErr);
+  if(_cl.unsent&&!_cl.conflict&&!_cl.held)items.push('未送信の変更があります（接続後に自動送信）');
+  if(_cl.empty&&_cl.pulled)items.push(_cl.baseRev>0?'クラウドに共有データの版がありません':'共有データが未登録です。最初に入力したメインPCで「初版として登録」を行ってください');
+  if(!items.length)return '<div id="cloud-warn-card"></div>';
+  return `<div id="cloud-warn-card" class="card" style="padding:12px 18px;margin-bottom:14px;border-left:4px solid var(--danger);background:#fff6f6"><div style="font-weight:700;font-size:13px;margin-bottom:4px">☁ クラウド同期の確認が必要です</div>${items.map(i=>`<div style="font-size:12px;margin:2px 0">・${esc(i)}</div>`).join('')}${onPage?'':`<div style="margin-top:6px"><button class="btn btn-sm" onclick="showPage('cloud')">同期状態を開く</button></div>`}</div>`;
+}
+function _cloudPageHtml(){
+  const f=d=>d?new Date(d).toLocaleString('ja-JP'):'—';
+  const code=(typeof SYNC_CODE!=='undefined')?SYNC_CODE:'（固定クラウド・同期コード不要）';
+  let h=`<div style="margin-bottom:14px"><h2 style="font-size:22px;font-weight:800">☁ 同期状態</h2><p style="color:var(--muted);font-size:13px">同じ同期コードの複数PCで共有データを編集できます。送信は「取得した版がクラウドで今も有効なとき」だけ行われ、別のPCが先に更新していた場合は上書きせずに未送信の変更を退避します。</p></div>`;
+  h+=_cloudWarnCardHtml(true);
+  const rows=[['使用中の同期コード',`<b>${esc(code)}</b>`+(typeof showSyncCode==='function'?` <button class="btn btn-sm" onclick="showSyncCode()">表示・変更</button>`:'')],['アプリ版数',APP_VER+'版'],['接続',fbConnected?'接続中（クラウド '+esc(String(fbRoot?fbRoot.toString().replace(/^https?:\/\/[^/]+\//,''):'—'))+'）':'未接続（このPCの保存データのみ）'],['状態',esc(_cl.status)],['このPCが持つ版',_cl.baseRev>0?('版 '+_cl.baseRev):'（未取得）'],['このPCで編集可能か',(!fbConnected)?'クラウド未接続のためこのPC内のみ':_cl.recovery?'<span style="color:var(--danger)">送信停止中（復旧未確認）</span>':(_cl.conflict||_cl.held)?'<span style="color:var(--danger)">送信停止中（競合／保留あり）</span>':(_cl.empty&&_cl.baseRev===0)?'初版登録が必要':(_cl.pulled?'編集可能（送信は版の一致を確認して行います）':'受信前（送信は保留）')],['最終受信成功',f(_cl.lastPullAt)],['最終送信成功',f(_cl.lastPushAt)],['未送信の変更',_cl.unsent?'<span style="color:var(--danger)">あり</span>':'なし'],['確定結果が未確認の候補版',(_cl.pending&&_cl.pending.length)?('<span style="color:var(--warn)">'+_cl.pending.length+'件（クラウド側で確定／不成立を確認できるまで保留。削除しません）</span>'):'なし'],['直近のエラー',_cl.lastErr?'<span style="color:var(--danger)">'+esc(_cl.lastErr)+'</span>':'なし']];
+  h+=`<div class="card" style="padding:14px 18px;margin-bottom:14px"><table style="font-size:13px">${rows.map(r=>`<tr><td style="color:var(--muted);padding:4px 14px 4px 0;white-space:nowrap">${r[0]}</td><td style="padding:4px 0">${r[1]}</td></tr>`).join('')}</table></div>`;
+  h+=`<div class="card" style="padding:14px 18px;margin-bottom:14px"><div style="font-weight:700;font-size:13px;margin-bottom:8px">操作</div><div class="flex" style="gap:8px;flex-wrap:wrap">`;
+  h+=`<button class="btn btn-sm" onclick="_cloudPullManual()" ${!fbConnected?'disabled':''}>最新データを取得</button>`;
+  h+=`<button class="btn btn-sm" onclick="_cloudPushManual()" ${(!fbConnected||!_cl.pulled||_cl.conflict||_cl.held||_cl.recovery)?'disabled':''}>今すぐ送信</button>`;
+  if(_cl.held||_cl.conflict||_cl.recovery)h+=`<button class="btn btn-sm" style="background:var(--danger);color:#fff" onclick="_cloudPullStash()">未送信の変更を退避して最新版を取得</button>`;
+  if(_cl.empty&&_cl.pulled&&_cl.baseRev===0)h+=`<button class="btn btn-sm" style="background:var(--ok);color:#fff" onclick="_cloudInitFirst()">このPCのデータを初版として登録（メインPCで）</button>`;
+  h+=`<button class="btn btn-sm" onclick="_cloudRulesCheck()" ${!fbConnected?'disabled':''}>クラウド設定の確認</button>`;
+  h+=`</div>`;
+  if(_cl.empty&&_cl.pulled&&_cl.baseRev===0)h+=`<div style="font-size:12px;color:var(--muted);margin-top:8px">共有データ（新方式）はまだ登録されていません。<b>最初に入力したメインPC</b>でバックアップを取り、保存済み月次が揃っていることを確認してから「初版として登録」を押してください。他のPCは登録後に「最新データを取得」を押します（そのPCの旧データは退避されます）。${_cl.oldInfo?'<br>（参考）旧方式のクラウドにある保存済み月次: '+esc(_cl.oldInfo.months.length?_cl.oldInfo.months.join('・'):'なし')+(_cl.oldInfo.at?'（最終更新 '+esc(_cl.oldInfo.at)+'）':''):''}</div>`;
+  h+=`</div>`;
+  if(_cl.stash){h+=`<div class="card" style="padding:14px 18px;margin-bottom:14px;border-left:4px solid var(--warn)"><div style="font-weight:700;font-size:13px;margin-bottom:6px">退避した変更</div><div style="font-size:12px">退避日時 ${esc(f(_cl.stash.at))}／理由: ${esc(_cl.stash.reason)}<br>内容: 保存済み月次 ${esc(_cl.stash.months.join('・')||'なし')}、主要データ ${_cl.stash.core} 件${_cl.stash.ok?'':'<br><span style="color:var(--danger)">※ IndexedDB への保存に失敗しています（ファイル保存はできません）</span>'}</div><div class="flex" style="gap:8px;margin-top:8px;flex-wrap:wrap"><button class="btn btn-sm" onclick="_cloudStashExport()">退避した変更をファイルに保存</button><button class="btn btn-sm" onclick="_cloudStashDrop()">退避を削除</button></div><div style="font-size:11px;color:var(--muted);margin-top:6px">保存したファイルは CSV取込ページの 📂 復元 で読み込めます（読み込むとこのPCの内容がその時点に戻り、改めて送信されます。クラウドの方が新しければ再び競合として止まります）。</div></div>`;}
+  if(_cl.lost){h+=`<div class="card" style="padding:14px 18px;margin-bottom:14px;border-left:4px solid var(--warn)"><div style="font-weight:700;font-size:13px;margin-bottom:6px">退避した月次（クラウド版に無く削除記録も無い月）</div><div style="font-size:12px">退避日時 ${esc(f(_cl.lost.at))}／${esc(_cl.lost.reason)}</div><div class="flex" style="gap:8px;margin-top:8px;flex-wrap:wrap"><button class="btn btn-sm" onclick="_cloudStashExport('lost')">ファイルに保存</button><button class="btn btn-sm" onclick="_cloudStashDrop('lost')">退避を削除</button></div></div>`;}
+  if(_cl.conflict){h+=`<div style="margin-bottom:14px"><button class="btn btn-sm" onclick="_cloudConflictClear()">競合の表示を消して送信を再開（退避は残す）</button></div>`;}
+  if(_cl.recovery){h+=`<div class="card" style="padding:14px 18px;margin-bottom:14px;border-left:4px solid var(--danger)"><div style="font-weight:700;font-size:13px;margin-bottom:6px">復旧未確認（送信停止中）</div><div style="font-size:12px">${esc(_cl.recovery.reason)}<br>対象の月ID: ${esc((_cl.recovery.months||[]).join('・'))}<br><b>復旧の手順:</b> 送信停止はこのままで、下の「未送信の変更を退避して最新版を取得」を押してください。クラウドの最新版の受信と保存が成功すると、送信停止は自動で解除されます（このPCの未送信分は退避され、ファイルに保存できます）。</div><div style="margin-top:8px"><button class="btn btn-sm" style="background:var(--danger);color:#fff" onclick="_cloudPullStash()">未送信の変更を退避して最新版を取得</button></div><div style="font-size:11px;color:var(--muted);margin-top:6px">※「確認済みにして送信を再開」は復旧前には押さないでください。最新版の取得で復帰できない場合（クラウドに版が無い・受信できない）に、月次分析で該当月の合計と明細を確認したうえでのみ使います。 <button class="btn btn-sm" onclick="_cloudRecoveryClear()">確認済みにして送信を再開（復帰できない場合のみ）</button></div></div>`;}
+  if(_cl.rulesCheck){h+=`<div class="card" style="padding:14px 18px;margin-bottom:14px"><div style="font-weight:700;font-size:13px;margin-bottom:6px">クラウド設定の確認結果（${esc(f(_cl.rulesCheck.at))}）</div>${_cl.rulesCheck.res.map(r=>`<div style="font-size:12px;margin:2px 0">${esc(r)}</div>`).join('')}</div>`;}
+  if(_cl.log.length){h+=`<div class="card" style="padding:14px 18px;margin-bottom:14px"><div style="font-weight:700;font-size:13px;margin-bottom:6px">同期ログ（直近）</div>${_cl.log.map(l=>`<div style="font-size:11px;color:var(--muted)">${esc(l)}</div>`).join('')}</div>`;}
+  h+=`<div class="card" style="padding:14px 18px;margin-bottom:14px;font-size:12px;color:var(--muted)">共有される内容: 商品・売上・仕入・棚卸・月次合計と明細・保護設定・手数料設定・経費など。共有されない内容（このPC内のみ）: 基準月・表示の絞込・月替わり準備の自動記録。<br>受信に失敗したときは、このPCに保存されているデータをそのまま表示します（黙って同期を諦めません）。</div>`;
+  return h;
+}
+window._cloudPageHtml=_cloudPageHtml;
 
 // ═══════════════════════════ STATE ═══════════════════════════
 const _LSP='dist_';
@@ -281,6 +684,7 @@ let state = {
   lastReset: LS('inv_last_reset') || null, // 直近の全CSV一括削除の記録 {at,ym（削除時の基準月＝削除対象の月）,prep（その削除に対応する作業月＝翌月）}
   prepYM: LS('inv_prep_ym') || null, // 月替わりの準備中の「今回作業する月」'YYYY-MM'（前月へ移動して一括削除する間の案内用。基準月がその月になると消える）
   cxDupDec: LS('inv_cxdup') || {}, // 手動キャンセルとCSVキャンセルの重複判断（負担が異なる場合の選択）
+  monthlyDeleted: LS('inv_monthly_deleted') || {}, // 月次削除の記録 {月ID:{at,year,month}}（同期で「意図した削除」と区別する。ローカル保存・バックアップ対象）
   manualInv: LS('inv_manual_inv') || [], // 棚卸の手動追加（作業中の棚卸）: {id,sku,name,qty,cost,price,supplier,date,reason,note,ym,fix,dupOk,at,hist}
   monthlyData: LS('inv_monthly') || [],
   purchaseLog: LS('inv_purchase_log') || [],
@@ -366,32 +770,10 @@ function save() {
   SS('inv_last_modified', state._lastModified);
   SS('inv_sel_year', state.selectedYear); SS('inv_sel_month', state.selectedMonth);
   SS('inv_removed_pending', state.removedPending);
-  SS('inv_manual_hist', state.manualHist||[]); SS('inv_reset_pending', state.resetPending||null); SS('inv_last_reset', state.lastReset||null); SS('inv_prep_ym', state.prepYM||null); SS('inv_cxdup', state.cxDupDec||{}); SS('inv_manual_inv', state.manualInv||[]);
+  SS('inv_manual_hist', state.manualHist||[]); SS('inv_reset_pending', state.resetPending||null); SS('inv_last_reset', state.lastReset||null); SS('inv_prep_ym', state.prepYM||null); SS('inv_cxdup', state.cxDupDec||{}); SS('inv_manual_inv', state.manualInv||[]); SS('inv_monthly_deleted', state.monthlyDeleted||{});
   SS('inv_monthly', state.monthlyData); SS('inv_purchase_log', state.purchaseLog); SS('inv_bulk_imported', state.bulkImported||{}); // 一括取込の記録も通常保存に含める（復元→再起動で失われないように）
-  // Firebase sync
-  (function(){
-    if(window._noCloud)return; // ローカル保存の完了確認が済むまでクラウドへ送らない
-    // データ消失ガード: ローカルの主要データが空で、クラウドに実データがある場合は上書きしない
-    const coreCount=(state.products||[]).length+(state.sales_priceter||[]).length+(state.sales_yahoo||[]).length+(state.sales_yafuoku||[]).length+(state.mercari||[]).length+(state.amazon_fba||[]).length+(state.purchaseLog||[]).length;
-    if(coreCount===0&&(LS('inv_cloud_had_data')||!window._fbPulled)){
-      console.warn('クラウド上書きを中止: ローカルが空でクラウドに既存データがあるため');
-      try{showBanner('⚠ データが空のため、クラウドへの上書きを中止しました（既存データ保護）','err');}catch(e){}
-      return;
-    }
-    fbSave({
-    products:state.products,unlisted:state.unlisted,removed:state.removed,
-    amazon_fba:state.amazon_fba,amazon_self:state.amazon_self,
-    mercari:state.mercari,mercariFiles:state.mercariFiles,
-    yahoo:state.yahoo,returns:state.returns,nai:state.nai,
-    lastSync:state.lastSync,lastUpload:state.lastUpload,
-    sheets:state.sheets,gasUrl:state.gasUrl,gasToken:state.gasToken,
-    sales_priceter:state.sales_priceter,sales_mercari:state.sales_mercari,
-    sales_yahoo:state.sales_yahoo,mercari_orders:state.mercari_orders,
-    yahoo_fees:state.yahoo_fees,rakuma_fees:state.rakuma_fees,yahooOrderTimes:state.yahooOrderTimes,mePreOverrides:state.mePreOverrides||{},costFix:state.costFix||{},dupDecisions:state.dupDecisions||{},mdCancelConf:state.mdCancelConf||{},meSkuFix:state.meSkuFix||{},mePreCxRes:state.mePreCxRes||{},mercariShopsAd:state.mercariShopsAd,feesMonthly:state.feesMonthly||{},feesYM:state.feesYM||null,feesSet:state.feesSet||{},auction_fees:state.auction_fees,
-    pendingShip:state.pendingShip,_manualPending:state._manualPending,monthlyData:state.monthlyData,sales_yafuoku:state.sales_yafuoku,sales_mercari_direct:state.sales_mercari_direct,sales_rakuma:state.sales_rakuma,customChannels:state.customChannels||[],sales_custom:state.sales_custom||{},colorConfig:state.colorConfig,_detectedColors:state._detectedColors,openingInv:state.openingInv,yafuoku_ship_deduct:state.yafuoku_ship_deduct,reimbursements:state.reimbursements,reimbursedSkus:state.reimbursedSkus,expenses:state.expenses,creditCards:state.creditCards,loans:state.loans,expenseAccounts:state.expenseAccounts,enabledChannels:state.enabledChannels,setupDone:state.setupDone,monthlyTasks:state.monthlyTasks,_lastModified:state._lastModified,
-    purchaseLog:state.purchaseLog,selectedYear:state.selectedYear,selectedMonth:state.selectedMonth,
-    removedPending:state.removedPending,manualHist:state.manualHist||[],resetPending:state.resetPending||null,lastReset:state.lastReset||null,prepYM:state.prepYM||null,cxDupDec:state.cxDupDec||{},manualInv:state.manualInv||[]
-  });})();
+  // Firebase sync（62版: 版番号方式。内容が変わったときだけ送信され、取得した版が有効なときだけ確定する）
+  if(!window._noCloud&&typeof _cloudSchedulePush==='function')_cloudSchedulePush();
 }
 
 // ═══════════════════════════ HELPERS ═══════════════════════════
@@ -1082,7 +1464,7 @@ const tabs = [
   {id:'expenses',label:'経費管理'},
 ];
 
-const SETTINGS_PAGES=['sheet','csv','expenses','fees','setup','monthly','sheetsetup','manual'];
+const SETTINGS_PAGES=['sheet','csv','expenses','fees','setup','monthly','sheetsetup','manual','cloud'];
 function renderTabs() {
   const inSettings=SETTINGS_PAGES.includes(state.page);
   const _menuFdItem=(icon,label,act)=>`<div onclick="${act}" style="padding:7px 14px 7px 28px;font-size:12px;cursor:pointer;background:#fafcff" onmouseover="this.style.background='#f0f5ff'" onmouseout="this.style.background='#fafcff'">${icon} ${label}</div>`;
@@ -1094,6 +1476,7 @@ function renderTabs() {
     +_menuItem('🔗','初回連携',"showPage('sheetsetup')")
     +_menuItem('📖','アプリマニュアル',"showPage('manual')")
     +_menuItem('📅','毎月の作業',"showPage('monthly')")
+    +_menuItem('☁','同期状態',"showPage('cloud')")
     +`<div style="border-top:1px solid var(--line)"></div>`
     +_subHead('🏪','使用する販路','ch')+_chSub
     +_menuItem('⚙','販売手数料',"showPage('fees')")
@@ -1143,6 +1526,7 @@ function renderMeta() {
   try{_updateHeroBtn();}catch(e){}
   const {finalInv}=buildInventory();
   document.getElementById('hero-meta').innerHTML = [
+    (typeof _cloudPillHtml==='function'?_cloudPillHtml():''),
     `最終同期: ${state.lastSync?new Date(state.lastSync).toLocaleString('ja-JP'):'—'}`,
     `登録SKU: ${state.products.length}`,
     `未出品(登録): ${state.unlisted.length}`,
@@ -1266,7 +1650,7 @@ function _computeSales(_pv){
   const _me={sales:meItems.reduce((s,i)=>s+(i.hasRefund?0:i.sales),0),cost:meItems.reduce((s,i)=>s+(i.hasRefund?0:i.cost*i.qty),0),fee:meItems.reduce((s,i)=>s+i.fee,0),ship:meItems.reduce((s,i)=>s+(i.ship||0),0),qty:meItems.reduce((s,i)=>s+(i.hasRefund?0:i.qty),0),profit:meItems.reduce((s,i)=>s+i.profit,0),items:meItems,refund:meRefundTotal,refundFee:meRefundFee,refundCount:meRefund.length,cancelCount:_meCxCnt,cancelAmt:_meCxAmt,cancelBurden:_meCxBurden,cancelAttn:_meCxAttn};
   const _msAd=(meItems.length>0)?(parseInt(state.mercariShopsAd||0,10)||0):0; // 取込行が無い（保存データ引き継ぎ）ときは広告費を二重に引かない
   if(_msAd>0){_me.profit-=_msAd;}
-  // ── Yahoo集計（GetPointFixDate空白=ヤフオク、日付あり=ショッピング、Quantity=0除外）
+  // ── Yahoo集計（_yhIsShop: オークションIDあり=ヤフオクストア・なし=Yahoo!ショッピング、Quantity=0除外）
   const yfComm=state.yahoo_fees.commission/100;const yfPR=state.yahoo_fees.pr_ad/100;
   const afComm=state.auction_fees.commission/100;const afPR=state.auction_fees.pr_ad/100;
   const afHPRate=state.auction_fees.high_price_rate/100;const afHPTh=state.auction_fees.high_price_threshold;
@@ -1280,16 +1664,16 @@ function _computeSales(_pv){
     const qty=parseInt(r['Quantity']||'0',10)||0;
     if(qty===0)return;
     {const _oid0=(r['OrderId']||'').trim(); // 前月の保存明細に含まれる注文（前月注文・当月出荷）は当月の集計から除外（二重計上防止）
-     if(_oid0&&_yPrevIds.has(_oid0)){if((r['GetPointFixDate']||'').trim())_ysEx++;else _yaEx++;return;}}
+     if(_oid0&&_yPrevIds.has(_oid0)){if(_yhIsShop(r))_ysEx++;else _yaEx++;return;}}
     const price=parseInt((r['UnitPrice']||'0').replace(/[,]/g,''),10)||0;
     const itemId=(r['ItemId']||'').trim();const title=(r['Title']||'').trim();
-    const gpfd=(r['GetPointFixDate']||'').trim();
+    const gpfd=_yhIsShop(r); // true=Yahoo!ショッピング／false=ヤフオクストア（_yhIsShop）
     const isRefund=!!r._isRefund;
     const baseCost=costMap[itemId]||0;const cost=isRefund?0:((r['_costOverride']!==undefined)?r['_costOverride']:baseCost);const sales=price*qty;
     const orderDate=(_yhDate(r)||'').slice(0,10); // 注文日優先（対応表になければ出荷日）
     if(_hasOT&&!(state.yahooOrderTimes||{})[(r['OrderId']||'').trim()])_yhUn++;
     {const _oym=_ymOf(orderDate);
-     if(_oym&&(_oym.y*100+_oym.m)<_ySel){const _gp0=(r['GetPointFixDate']||'').trim();if(_gp0)_ysEx++;else _yaEx++;return;}}
+     if(_oym&&(_oym.y*100+_oym.m)<_ySel){if(_yhIsShop(r))_ysEx++;else _yaEx++;return;}}
     const shipY=parseInt(r['_ship'],10)||0;
     const _mfee=(isRefund&&r._fee!==undefined&&r._fee!=='')?(parseInt(String(r._fee),10)||0):null; // 手動キャンセル行の実負担手数料（入力値）。無い旧行は料率計算のまま（_feeRate で「実負担未確認」表示）
     if(!gpfd){
@@ -1686,6 +2070,7 @@ function _renderAllCore() {
   _feesSyncMonth();
   const _pv=_pastView();
   html+=`<div class="page ${state.page==='dash'?'active':''}">`;
+  try{html+=_cloudWarnCardHtml();}catch(e){}
   // ── グローバル基準月セレクター
   html+=`<div class="card" style="padding:12px 18px;margin-bottom:14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span style="font-size:13px;font-weight:700">📅 基準月:</span><select onchange="state.selectedYear=parseInt(this.value);save();renderAll()" style="width:85px">${(()=>{let o='';for(let y=2024;y<=2030;y++)o+=`<option value="${y}" ${y===state.selectedYear?'selected':''}>${y}</option>`;return o;})()}</select>年<select onchange="state.selectedMonth=parseInt(this.value);save();renderAll()" style="width:65px">${(()=>{let o='';for(let m2=1;m2<=12;m2++)o+=`<option value="${m2}" ${m2===state.selectedMonth?'selected':''}>${m2}</option>`;return o;})()}</select>月<span style="font-size:11px;color:var(--muted)">ここで選択した月が全ページ・月次保存の対象になります</span></div>`;
 
@@ -2201,6 +2586,7 @@ function doGet(e) {
   html+=`</div></div>`;
   // ── Manual Page
   html+=`<div class="page ${state.page==='manual'?'active':''}">${state.page==='manual'?_manualHtml():''}</div>`;
+  html+=`<div class="page ${state.page==='cloud'?'active':''}" id="page-cloud">${state.page==='cloud'?_cloudPageHtml():''}</div>`;
   // ── Monthly Page
   html+=`<div class="page ${state.page==='monthly'?'active':''}">`;
   if(_pv.mode==='saved')html+=`<div class="card" style="padding:10px 16px;margin-bottom:14px;background:#fff8e6;border:1px solid #f0d890;font-size:12px">🗄 基準月 ${state.selectedYear}年${state.selectedMonth}月 は保存済みの過去月です（取り込んでいる売上データは ${_pv.liveYM?_pv.liveYM.y+'年'+_pv.liveYM.m+'月':'なし'} 分）。毎月の作業は作業中の月に基準月を戻して行ってください。</div>`;
@@ -3632,7 +4018,7 @@ async function handleSalesUpload(key,input){
     const manualRows=(state[key]||[]).filter(r=>_isManualRow(key,r));
     const amtOf=key==='sales_mercari'?(r=>parseInt(String(r['売上（税込）']||'0').replace(/[,]/g,''),10)||0):(r=>(parseInt(String(r['UnitPrice']||'0').replace(/[,]/g,''),10)||0)*(parseInt(r['Quantity']||'1',10)||1));
     const dateOf=key==='sales_mercari'?(r=>r['購入日']||r['販売日']||r['注文日']||''):(r=>_yhDate(r)||'');
-    _dres=_dupMark(key,[...manualRows.filter(r=>!r._isRefund),..._manualRefRows(key)],data,amtOf,dateOf,key==='sales_yahoo'?(r=>(r['GetPointFixDate']||'').trim()?'shop':'auc'):null); // Yahoo!はショッピング／ヤフオクストアの区分が同じ行だけ候補。保存明細・履歴の手動行も比較対象
+    _dres=_dupMark(key,[...manualRows.filter(r=>!r._isRefund),..._manualRefRows(key)],data,amtOf,dateOf,key==='sales_yahoo'?(r=>_yhIsShop(r)?'shop':'auc'):null); // Yahoo!はショッピング／ヤフオクストアの区分が同じ行だけ候補。保存明細・履歴の手動行も比較対象
     data=[...manualRows,..._dres.rows];
   }
   state[key]=data;state.lastUpload={...state.lastUpload,[key]:new Date().toISOString()};if(_cfN)setTimeout(()=>_cfBanner(key,_cfN),80);
@@ -3766,7 +4152,7 @@ function _dupBanner(lab,res){
   if(res.cand>0)showBanner('⚠ '+lab+': 手動入力と同額のCSV取引 '+res.cand+'件を重複候補として表示しています（集計には含まれたままです）。売上管理の明細で商品名・金額・日付を確認し、重複なら✕削除・別取引なら↩解除してください','err');
 }
 function _dupRowsAll(){const f=r=>r._dupOfManual||r._dupCandidate;return [...(state.sales_rakuma||[]),...(state.sales_mercari_direct||[]),...(state.sales_yafuoku||[]),...(state.sales_mercari||[]),...(state.sales_yahoo||[]),..._cuAllRows()].filter(f);}
-function _dupFirstDetail(){const f=r=>r._dupOfManual||r._dupCandidate;if((state.sales_rakuma||[]).some(f))return 'rakuma';if((state.sales_mercari_direct||[]).some(f))return 'mercari_direct';if((state.sales_yafuoku||[]).some(f))return 'yafuoku';if((state.sales_mercari||[]).some(f))return 'mercari';if((state.sales_yahoo||[]).some(f))return (state.sales_yahoo||[]).find(f)['GetPointFixDate']?'yahoo_shop':'yahoo_auc';return 'rakuma';}
+function _dupFirstDetail(){const f=r=>r._dupOfManual||r._dupCandidate;if((state.sales_rakuma||[]).some(f))return 'rakuma';if((state.sales_mercari_direct||[]).some(f))return 'mercari_direct';if((state.sales_yafuoku||[]).some(f))return 'yafuoku';if((state.sales_mercari||[]).some(f))return 'mercari';if((state.sales_yahoo||[]).some(f))return _yhIsShop((state.sales_yahoo||[]).find(f))?'yahoo_shop':'yahoo_auc';return 'rakuma';}
 window._dupRowsAll=_dupRowsAll;window._dupFirstDetail=_dupFirstDetail;
 function _dupDecide(key,row,dec){try{const k=_cfRowKey(key,row);if(!k)return;state.dupDecisions=state.dupDecisions||{};state.dupDecisions[k]=dec;}catch(e){}}
 window._dupMark=_dupMark;window._dupDecide=_dupDecide;
@@ -3933,7 +4319,7 @@ function calcAucHpActive(rowsArr){
   let sum=0;
   rowsArr.forEach(r2=>{
     if(r2._isRefund)return;
-    const gp=(r2['GetPointFixDate']||'').trim();if(gp)return;
+    if(_yhIsShop(r2))return;
     const s=(parseInt((r2['UnitPrice']||'0').replace(/[,]/g,''),10)||0)*(parseInt(r2['Quantity']||'0',10)||0);
     if(s>=th)sum+=s;
   });
@@ -3941,7 +4327,7 @@ function calcAucHpActive(rowsArr){
 }
 // 仕入日の表記ゆれ正規化: 年なし(8/2)はシート名の年で補完・和暦風(2026年8月2日)・Excelシリアル値対応
 // CSV保存の軽量化: コードが参照する列＋将来用列のみ保存（元CSVは無傷・再アップで復旧可）
-const _CSV_KEEP=new Set(["type","shipping_id","variant_id","order_price","order_coupon_discount_amount","order_type","明細種別","明細番号","キャンセル日","発送日","SKU Code","メルカリ便送料（税込）","落札者/購入者の支払金額","払い戻し手数料","返金手数料","補償","AmazonOrderId","purchase_date","payment_date","product_price","product_name","quantity","coupon_discount_amount","#8B4513", "ASIN", "Amazon手数料", "Amazon注文番号", "CouponDiscount", "CouponId", "GetPointFixDate", "IsYahooAuctionOrder", "ItemId", "ItemOptionPrice", "LeadTimeStart", "LineGetBonusChargedToStore", "LineGetPointChargedToStore", "OriginalPrice", "Quantity", "ReleaseDate", "SKU", "Title", "UnitPrice", "Yahoo!", "Yahoo!オークション 落札システム利用料", "Yahoo!ショッピング", "Yahoo!フリマ", "Yahoo!フリマ 販売手数料", "_costOverride", "_manualPending", "_profitOverride", "_salesOverride", "_ship", "_shipOverride", "a-inv-search", "a-pl-search", "a-pl-sort", "a-sl-search", "a-sl-sort", "amazon-order-id", "amazon_fba", "amazon_self", "amount", "amount-total", "approval-date", "asin", "auction_fees", "cc-billing", "cc-closing", "cc-limit", "cc-name", "code", "colorConfig", "condition", "cost", "creditCards", "date", "detail-month", "detailed-disposition", "expenseAccounts", "expenses", "fee", "fees", "fixed", "gasToken", "gasUrl", "inv-age", "inv-pf", "inv-search", "inv-sort-key", "invCost", "invCount", "item_id", "lastSync", "lastUpload", "ln-manual", "ln-months", "ln-principal", "ln-rate", "ln-start", "ln-title", "loans", "memo", "mercari", "mercariFiles", "mercari_orders", "monthlyData", "na-pf-filter", "na-search", "nai", "name", "openingInv", "orderId", "order_id", "original_product_id", "other", "pd-search", "pending", "pendingShip", "pl-search", "pl-sort", "prod-search", "product-name", "products", "profit", "purchaseCount", "purchaseLog", "purchases", "qty", "quantity", "range-em", "range-ey", "range-sm", "range-sy", "rate", "reason", "refund", "reimbursedSkus", "reimbursement-id", "reimbursements", "removed", "removedPending", "return-date", "returns", "ri-search", "rp-search", "rp-sort", "rs-search", "rs-sort", "sales", "sales_mercari", "sales_mercari_direct", "sales_priceter", "sales_rakuma", "sales_yafuoku", "sales_yahoo", "selectedMonth", "selectedYear", "seller-sku", "sheets", "ship", "sku", "sl-search", "sl-sort", "title", "ul-search", "ul-status-filter", "unit", "unlisted", "variable", "yafuoku_ship_deduct", "yahoo", "yahoo_fees", "その他", "セラーSKU", "タイトル", "ツール・サブスク代", "プライスター", "メルカリ", "メルカリShops", "メーカー", "ヤフオク", "ヤフオクストア", "ラクマ", "仕入", "仕入れ価格", "仕入価格", "仕入先", "仕入在庫数", "仕入日", "保険料", "修繕費", "借入残高合計（概算）", "出品価格", "出品者SKU", "単価", "取扱日", "受取金額", "合計返金額", "商品ID", "商品あたりの返金額", "商品の状態", "商品ステータス", "商品名", "商品管理番号", "固定費", "在庫数", "在庫期間（日）", "地代家賃", "売れた個数", "売上", "売上（税込）", "変動費", "広告宣伝費", "当月経費合計", "当月返済合計", "役員報酬", "手数料", "承認日", "接待交際費", "支払手数料", "数量", "新聞図書費", "旅費交通費", "日付", "水道光熱費", "決済ID", "注文日", "注文日時", "注文番号", "消耗品費", "減価償却費", "状態", "理由", "研修費", "租税公課", "粗利益", "給料・外注費（固定）", "給料・外注費（変動）", "荷造運賃", "補填仕入額", "補填利益額", "補填額", "販売価格", "販売手数料（税込）", "販売日", "販売日時", "販路", "購入日", "購入日時", "車両費", "返品日", "返品理由", "返金 ID", "返金ID", "返金総額", "送料", "通信費", "配送経路", "金額", "雑費", "🏠 固定費", "🏠 固定費（毎月共通）", "📊 変動費", "📊 変動費（当月）", "📎 その他経費", "📎 その他経費（当月）"]);
+const _CSV_KEEP=new Set(["ItemYahooAucId","type","shipping_id","variant_id","order_price","order_coupon_discount_amount","order_type","明細種別","明細番号","キャンセル日","発送日","SKU Code","メルカリ便送料（税込）","落札者/購入者の支払金額","払い戻し手数料","返金手数料","補償","AmazonOrderId","purchase_date","payment_date","product_price","product_name","quantity","coupon_discount_amount","#8B4513", "ASIN", "Amazon手数料", "Amazon注文番号", "CouponDiscount", "CouponId", "GetPointFixDate", "IsYahooAuctionOrder", "ItemId", "ItemOptionPrice", "LeadTimeStart", "LineGetBonusChargedToStore", "LineGetPointChargedToStore", "OriginalPrice", "Quantity", "ReleaseDate", "SKU", "Title", "UnitPrice", "Yahoo!", "Yahoo!オークション 落札システム利用料", "Yahoo!ショッピング", "Yahoo!フリマ", "Yahoo!フリマ 販売手数料", "_costOverride", "_manualPending", "_profitOverride", "_salesOverride", "_ship", "_shipOverride", "a-inv-search", "a-pl-search", "a-pl-sort", "a-sl-search", "a-sl-sort", "amazon-order-id", "amazon_fba", "amazon_self", "amount", "amount-total", "approval-date", "asin", "auction_fees", "cc-billing", "cc-closing", "cc-limit", "cc-name", "code", "colorConfig", "condition", "cost", "creditCards", "date", "detail-month", "detailed-disposition", "expenseAccounts", "expenses", "fee", "fees", "fixed", "gasToken", "gasUrl", "inv-age", "inv-pf", "inv-search", "inv-sort-key", "invCost", "invCount", "item_id", "lastSync", "lastUpload", "ln-manual", "ln-months", "ln-principal", "ln-rate", "ln-start", "ln-title", "loans", "memo", "mercari", "mercariFiles", "mercari_orders", "monthlyData", "na-pf-filter", "na-search", "nai", "name", "openingInv", "orderId", "order_id", "original_product_id", "other", "pd-search", "pending", "pendingShip", "pl-search", "pl-sort", "prod-search", "product-name", "products", "profit", "purchaseCount", "purchaseLog", "purchases", "qty", "quantity", "range-em", "range-ey", "range-sm", "range-sy", "rate", "reason", "refund", "reimbursedSkus", "reimbursement-id", "reimbursements", "removed", "removedPending", "return-date", "returns", "ri-search", "rp-search", "rp-sort", "rs-search", "rs-sort", "sales", "sales_mercari", "sales_mercari_direct", "sales_priceter", "sales_rakuma", "sales_yafuoku", "sales_yahoo", "selectedMonth", "selectedYear", "seller-sku", "sheets", "ship", "sku", "sl-search", "sl-sort", "title", "ul-search", "ul-status-filter", "unit", "unlisted", "variable", "yafuoku_ship_deduct", "yahoo", "yahoo_fees", "その他", "セラーSKU", "タイトル", "ツール・サブスク代", "プライスター", "メルカリ", "メルカリShops", "メーカー", "ヤフオク", "ヤフオクストア", "ラクマ", "仕入", "仕入れ価格", "仕入価格", "仕入先", "仕入在庫数", "仕入日", "保険料", "修繕費", "借入残高合計（概算）", "出品価格", "出品者SKU", "単価", "取扱日", "受取金額", "合計返金額", "商品ID", "商品あたりの返金額", "商品の状態", "商品ステータス", "商品名", "商品管理番号", "固定費", "在庫数", "在庫期間（日）", "地代家賃", "売れた個数", "売上", "売上（税込）", "変動費", "広告宣伝費", "当月経費合計", "当月返済合計", "役員報酬", "手数料", "承認日", "接待交際費", "支払手数料", "数量", "新聞図書費", "旅費交通費", "日付", "水道光熱費", "決済ID", "注文日", "注文日時", "注文番号", "消耗品費", "減価償却費", "状態", "理由", "研修費", "租税公課", "粗利益", "給料・外注費（固定）", "給料・外注費（変動）", "荷造運賃", "補填仕入額", "補填利益額", "補填額", "販売価格", "販売手数料（税込）", "販売日", "販売日時", "販路", "購入日", "購入日時", "車両費", "返品日", "返品理由", "返金 ID", "返金ID", "返金総額", "送料", "通信費", "配送経路", "金額", "雑費", "🏠 固定費", "🏠 固定費（毎月共通）", "📊 変動費", "📊 変動費（当月）", "📎 その他経費", "📎 その他経費（当月）"]);
 ['number','price','akaji','takane','conditionNote','conditionN','item-name','OrderId'].slice(0,8).forEach(k=>_CSV_KEEP.add(k));
 
 // ═══ メルカリShops 売上明細（まとめ買い対応版／未対応版）の正規化・SKU特定・キャンセル行の照合 ═══
@@ -4304,6 +4690,10 @@ function _skuFromTitle(name){
   const m=String(name||'').trim().match(/(?:^|[\s\u3000])(\d{6}(?:-1)?)$/);
   return m?m[1]:'';
 }
+// Yahoo!売上行の販路判定: 明細CSVに ItemYahooAucId（オークションID）列がある行はその有無で判定（あり=ヤフオクストア・空=Yahoo!ショッピング）。
+// 列を持たない行（61版より前に取り込んだ作業用データ・手動入力行）は従来どおりポイント確定日 GetPointFixDate の有無で判定する（ポイント0のショッピング注文は旧規則では誤ってヤフオクストアになる）。
+function _yhIsShop(r){if(!r)return false;if(Object.prototype.hasOwnProperty.call(r,'ItemYahooAucId'))return !String(r['ItemYahooAucId']||'').trim();return !!String(r['GetPointFixDate']||'').trim();}
+window._yhIsShop=_yhIsShop;
 function _yhPrevSavedIds(){ // 前月の保存明細（Yahoo!ショッピング・ヤフオクストア）の注文番号。注文データが無く出荷日で翌月扱いになった行の二重計上を防ぐ
   const y=state.selectedYear,m=state.selectedMonth;const py=m===1?y-1:y,pm=m===1?12:m-1;const s=new Set();
   const e=_mdEntryOf(py,pm);if(!e)return s;const det=LS('inv_md_'+e.id);if(!det)return s;
@@ -4604,6 +4994,7 @@ function _manualHtml(){
     (isDist
       ?`<b>クラウド同期（同期コード方式）:</b> 初回アクセス時に16桁の同期コードが自動発行され、データはクラウドに自動保存されます。発行時にコードのテキストファイルが保存され、アプリのURLにも <code>?code=…</code> として付きます。<b>この URL をブックマーク</b>しておけば、ブラウザのデータを消してもブックマークから開くだけで復元できます。別のPCで使うには、そのURLを開くか、⚙設定 →「🔑 同期コード」でコードを入力します。バックアップJSONにもコードが含まれます。<b>コードは他人に教えないでください</b>。2台で同時に編集しないでください。<br>`
       :`<b>クラウド同期:</b> この版は固定のクラウドに自動保存されます（同期コード不要）。開くだけで最新データが同期されます。<br>`)+
+    `<b>複数PCでの同期（62版）:</b> 共有データは「版」としてクラウドに保存され、送信は<b>取得した版がクラウドで今も有効なとき</b>だけ行われます。別のPCが先に更新していた場合は上書きせず、このPCの未送信の変更を退避して ⚙設定 →「☁ 同期状態」で案内します（「未送信の変更を退避して最新版を取得」で解消）。受信の反映に失敗して元に戻せなかった場合は「復旧未確認（送信停止）」になります。送信停止のまま「未送信の変更を退避して最新版を取得」を押し、受信・保存が成功すると停止は自動で解除されます（「確認済みにして送信を再開」は復帰できない場合だけ）。基準月・表示の絞込・毎月の作業のチェック・月替わり準備の記録はPCごとで共有されません。受信に失敗したときは「このPCの保存データを表示中」と表示します。<b>初回だけ</b>、最初に入力したメインPCで「☁ 同期状態」→「このPCのデータを初版として登録」を行ってください。<br>`+
     `<b>バックアップ:</b> ⚙設定 →「💾 バックアップ（全データ）」で手動作成、月次保存時と1日1回は自動作成。<b>復元:</b> ⚙設定 →「📂 復元」でJSONを選択。<b>同期前に戻す:</b> 全シート同期・クラウド同期の直前状態に戻せます（同期事故の復旧用）。<br>
      <b>保存領域:</b> ブラウザの保存領域が満杯になっても、拡張保存領域（IndexedDB）に自動退避します。<br>
      <b>🗑 全CSV一括削除（作業用データの一括削除）:</b> ⚙設定 → CSV取込 の右上。毎月の作業②として、前月の月次保存のあと基準月を前月のままで実行し、作業用データを空にしてから基準月を変えて今回の月のCSVを取り込みます（同じ月を作り直すときは基準月をその月のままで実行）。<br>
@@ -6187,7 +6578,8 @@ function _liveDataYM(){
     const _R=k=>((typeof _chOrigRows==='function'?_chOrigRows(k):state[k])||[]);
     const _selK=state.selectedYear*100+state.selectedMonth;const _mf=r=>{r.__mf=1;return r;};
     [..._R('sales_priceter'),..._R('sales_mercari'),..._R('sales_yahoo'),..._R('sales_yafuoku').map(_mf),..._R('sales_mercari_direct').map(_mf),..._R('sales_rakuma').map(_mf),..._cuAllRows().map(_mf)].forEach(r=>{
-      if(r._isRefund||r._preship)return;const ym=_ymOf(pick(r));if(!ym)return;const k=ym.y*100+ym.m;if(r.__mf&&k!==_selK){delete r.__mf;return;}delete r.__mf;cnt[k]=(cnt[k]||0)+1;total++;
+      const mf=!!r.__mf;delete r.__mf; // 一時的な印は必ず消す（行に残ると保存・共有データの内容が変わってしまう）
+      if(r._isRefund||r._preship)return;const ym=_ymOf(pick(r));if(!ym)return;const k=ym.y*100+ym.m;if(mf&&k!==_selK)return;cnt[k]=(cnt[k]||0)+1;total++;
     });
     if(!total)return null;
     let best=null;Object.keys(cnt).forEach(k=>{if(best===null||cnt[k]>cnt[best])best=k;});
@@ -7111,7 +7503,7 @@ function _saveMonthlyDataCore(){
   const prevItems=[];const _selYM=year*100+month;const _pushS=(it,ym)=>{if(ym&&(ym.y*100+ym.m)<_selYM){prevItems.push({...it,_prev:1});}};  // 前月販売分（集計外）だけ集める。当月分の明細は _computeSales の販路データから作成済み
   [...state.sales_mercari,..._mePreRows()].forEach(r=>{const oid=(r['注文番号']||'').trim();const name=(r['商品名']||'').trim();const s2=parseInt((r['売上（税込）']||'0').replace(/[,]/g,''),10)||0;const f2=parseInt((r['販売手数料（税込）']||'0').replace(/[,]/g,''),10)||0;const q2=parseInt(r['数量']||'1',10)||1;const sku2=_meSkuOf(r,_moCtx)||'';const bc=sku2?cm[sku2]||0:0;const c2=(r['_costOverride']!==undefined)?r['_costOverride']:bc;const date=fmtDate(r['購入日']||'');_pushS(Object.assign({sku:sku2||oid,name,date,sales:s2,qty:q2,fee:f2,cost:c2,profit:s2-f2-c2*q2,platform:'メルカリShops',orderId:oid||undefined},r._lineKind==='キャンセル'?{cancel:1,cancelAt:r._cancelAt||''}:{}),_ymOf(r['販売日']||r['購入日']||r['注文日']));});
   const yC=state.yahoo_fees.commission/100+state.yahoo_fees.pr_ad/100;const aC=state.auction_fees.commission/100+state.auction_fees.pr_ad/100;
-  state.sales_yahoo.forEach(r=>{const q2=parseInt(r['Quantity']||'0',10)||0;if(!q2)return;const pr=parseInt((r['UnitPrice']||'0').replace(/[,]/g,''),10)||0;const gp=(r['GetPointFixDate']||'').trim();const iid=(r['ItemId']||'').trim();const title=(r['Title']||'').trim();const bc=cm[iid]||0;const c2=(r['_costOverride']!==undefined)?r['_costOverride']:bc;const s2=pr*q2;const f2=Math.round(s2*(gp?yC:aC));const date=fmtDate(r['LeadTimeStart']||'');_pushS({sku:iid,name:title,date,sales:s2,qty:q2,fee:f2,cost:c2,profit:s2-c2*q2-f2,platform:gp?'Yahoo!ショッピング':'ヤフオクストア',orderId:(r['OrderId']||'').trim()||undefined},_ymOf(_yhDate(r)));});
+  state.sales_yahoo.forEach(r=>{const q2=parseInt(r['Quantity']||'0',10)||0;if(!q2)return;const pr=parseInt((r['UnitPrice']||'0').replace(/[,]/g,''),10)||0;const gp=_yhIsShop(r);const iid=(r['ItemId']||'').trim();const title=(r['Title']||'').trim();const bc=cm[iid]||0;const c2=(r['_costOverride']!==undefined)?r['_costOverride']:bc;const s2=pr*q2;const f2=Math.round(s2*(gp?yC:aC));const date=fmtDate(r['LeadTimeStart']||'');_pushS({sku:iid,name:title,date,sales:s2,qty:q2,fee:f2,cost:c2,profit:s2-c2*q2-f2,platform:gp?'Yahoo!ショッピング':'ヤフオクストア',orderId:(r['OrderId']||'').trim()||undefined},_ymOf(_yhDate(r)));});
   if(_inhM&&_inhM.names.length){const _nm=new Set(_inhM.names);prevItems.push(..._inhM.prev.filter(i=>_nm.has(i.platform)).map(i=>({...i,_prev:1})));}
   // Purchase items for this month
   const pItems=[];
@@ -7221,6 +7613,7 @@ function deleteMonthlyData(id){
   if(!confirm(`${d.year}年${d.month}月のデータを削除しますか？`))return;
   try{localStorage.removeItem(_LSP+'inv_md_'+id);fbDeleteDetail('inv_md_'+id);if(window._idbCache)delete window._idbCache['inv_md_'+id];if(window._mdCache)delete window._mdCache['inv_md_'+id];if(window._mdUnsaved)delete window._mdUnsaved['inv_md_'+id];if(window._mdConflicts)delete window._mdConflicts['inv_md_'+id];_idbDel(_mdIdbKey('inv_md_'+id)).catch(()=>{});}catch(e){}
   state.monthlyData=state.monthlyData.filter(m=>m.id!==id);
+  state.monthlyDeleted=(state.monthlyDeleted&&typeof state.monthlyDeleted==='object')?state.monthlyDeleted:{};state.monthlyDeleted[id]={at:new Date().toISOString(),year:d.year,month:d.month}; // 削除記録（同期で「意図した削除」と区別する）
   state._viewMonth=null;
   _sweepSoldUnlisted();save();renderAll();
 }
@@ -8190,7 +8583,7 @@ function _rowIsRefund(key,r){if(key==='sales_priceter')return !!r._isRefund||!!r
 function _rowQtyOf(key,r){if(key==='sales_priceter')return parseInt(r['売れた個数']||'1',10)||1;if(key==='sales_yahoo')return parseInt(r['Quantity']||'1',10)||1;if(key==='sales_yafuoku')return 1;return parseInt(r['数量']||'1',10)||1;}
 function _rowFeeOf(key,r){const n=v=>parseInt(String(v||'0').replace(/[,¥]/g,''),10)||0;if(key==='sales_priceter')return Math.abs(n(r['Amazon手数料']));if(key==='sales_mercari')return n(r['販売手数料（税込）']);if(key==='sales_yahoo')return n(r._fee);if(key==='sales_yafuoku'){const a=String(r['Yahoo!オークション 落札システム利用料']||'').trim();return (a&&a!=='-')?n(a):n(r['Yahoo!フリマ 販売手数料']);}return n(r['手数料']);}
 function _rowShipOf(key,r){const n=v=>parseInt(String(v||'0').replace(/[,¥]/g,''),10)||0;if(key==='sales_yafuoku'){const s=String(r['送料']||'').trim();return (s&&s!=='-')?n(s):0;}if(key==='sales_priceter'||key==='sales_mercari'||key==='sales_yahoo')return n(r._ship);return n(r['送料']);}
-function _rowPlatformOf(key,r){if(key==='sales_yahoo')return String(r['GetPointFixDate']||'').trim()?'Yahoo!ショッピング':'ヤフオクストア';if(key==='sales_yafuoku'){const a=String(r['Yahoo!オークション 落札システム利用料']||'').trim();return (a&&a!=='-')?'ヤフオク':'Yahoo!フリマ';}if(String(key).indexOf('cu_')===0){const c=_cuById(key.slice(3));return c?c.name:key;}return {sales_priceter:'プライスター',sales_mercari:'メルカリShops',sales_mercari_direct:'メルカリ',sales_rakuma:'ラクマ'}[key]||key;}
+function _rowPlatformOf(key,r){if(key==='sales_yahoo')return _yhIsShop(r)?'Yahoo!ショッピング':'ヤフオクストア';if(key==='sales_yafuoku'){const a=String(r['Yahoo!オークション 落札システム利用料']||'').trim();return (a&&a!=='-')?'ヤフオク':'Yahoo!フリマ';}if(String(key).indexOf('cu_')===0){const c=_cuById(key.slice(3));return c?c.name:key;}return {sales_priceter:'プライスター',sales_mercari:'メルカリShops',sales_mercari_direct:'メルカリ',sales_rakuma:'ラクマ'}[key]||key;}
 function _hashStr(s){let h=5381;for(let i=0;i<s.length;i++)h=((h<<5)+h+s.charCodeAt(i))|0;return (h>>>0).toString(36);}
 // 手動行の識別子: 注文番号が manual_ のものはそれ、無い販路は内容から決定的に作る（同じ行を何度退避しても同じ）
 function _manualMidOf(key,r){const t=v=>String(v||'').trim();if(r._mid)return r._mid;let o='';if(key==='sales_priceter')o=t(r['AmazonOrderId']);else if(key==='sales_mercari')o=t(r['注文番号']);else if(key==='sales_yafuoku')o=t(r['決済ID']);if(o&&o.startsWith('manual_'))return o;return 'mh_'+_hashStr([key,_rowSkuOf(key,r),_rowNameOf(key,r),_rowAmtOf(key,r),_rowQtyOf(key,r),_rowDateOf(key,r),_rowIsRefund(key,r)?1:0].join('|'));}
@@ -8399,82 +8792,7 @@ _recoverDetectedColors();
 renderAll();
 
 // Then try Firebase sync in background (non-blocking)
-(async function bgSync(){
-  try{
-    if(!fbConnected)return;
-    const authed=await _anonAuth();
-    if(!authed)return;
-    const snap=await Promise.race([
-      fbRef.child('state').once('value'),
-      new Promise((_,r)=>setTimeout(()=>r('timeout'),5000))
-    ]);
-    const fbData=snap.val();
-    if(fbData){
-      // タイムスタンプ比較: ローカルの方が新しければクラウドで上書きしない（データ消失防止）
-      const fbTime=fbData._lastModified||0;
-      const localTime=state._lastModified||0;
-      const _fbCore=(fbData.products||[]).length+(fbData.sales_priceter||[]).length+(fbData.purchaseLog||[]).length+(fbData.sheets||[]).length;
-      const _lcCore=(state.products||[]).length+(state.sales_priceter||[]).length+(state.purchaseLog||[]).length+(state.sheets||[]).length;
-      if(localTime>fbTime&&!(_lcCore===0&&_fbCore>0)){
-        window._fbPulled=true;
-        console.log('Firebase sync: local is newer ('+new Date(localTime).toLocaleString()+' > '+(fbTime?new Date(fbTime).toLocaleString():'なし')+') — uploading local data');
-        save();
-        return;
-      }
-      const keys=['products','unlisted','removed','amazon_fba','amazon_self','mercari','mercariFiles','yahoo','returns','nai','lastSync','lastUpload','sheets','gasUrl','gasToken','sales_priceter','sales_mercari','sales_yahoo','mercari_orders','yahoo_fees','rakuma_fees','auction_fees','pendingShip','_manualPending','monthlyData','purchaseLog','selectedYear','selectedMonth','removedPending','sales_yafuoku','sales_mercari_direct','sales_rakuma','customChannels','sales_custom','colorConfig','openingInv','yafuoku_ship_deduct','reimbursements','reimbursedSkus','expenses','creditCards','loans','expenseAccounts','enabledChannels','setupDone','monthlyTasks','yahooOrderTimes','mePreOverrides','costFix','dupDecisions','mdCancelConf','meSkuFix','mePreCxRes','feesMonthly','feesYM','feesSet','manualHist','resetPending','lastReset','prepYM','cxDupDec','manualInv'];
-      // クラウド適用前の自動退避（同期による上書き事故からの復元用・IndexedDBは容量制限が緩い）
-      try{
-        if(((state.sales_priceter||[]).length+(state.products||[]).length+(state.purchaseLog||[]).length+(state.monthlyData||[]).length)>0){
-          const _snap={};Object.keys(state).forEach(k=>{if(k.charAt(0)!=='_')_snap[k]=state[k];});
-          _idbSet('presync_backup',{at:new Date().toISOString(),data:_snap}).catch(()=>{});
-        }
-      }catch(e){}
-      let changed=false;
-      // クラウドに実データがあることを記録（空上書きガード用）
-      if(((fbData.products||[]).length+(fbData.sales_priceter||[]).length+(fbData.purchaseLog||[]).length)>0)SS('inv_cloud_had_data',1);
-      if(fbTime>localTime){state._lastModified=fbTime;SS('inv_last_modified',fbTime);}
-      const _hasData=(k,v)=>{
-        if(v===undefined||v===null)return false;
-        if(Array.isArray(v))return v.length>0;
-        if(k==='expenses')return ((v.fixed||[]).length>0)||Object.keys(v.monthly||{}).length>0;
-        if(typeof v==='object')return Object.keys(v).length>0;
-        return true;
-      };
-      const _protectKeys=['expenses','creditCards','loans','expenseAccounts','reimbursements','reimbursedSkus','monthlyData','yahooOrderTimes'];
-      keys.forEach(k=>{
-        if(fbData[k]===undefined)return;
-        if(_protectKeys.includes(k)&&!_hasData(k,fbData[k])&&_hasData(k,state[k])){
-          console.warn('同期保護: クラウド側が空のため上書きしない →',k);
-          return; // ローカルの実データを守る（次のsaveでクラウドへ再送信される）
-        }
-        if(JSON.stringify(state[k])!==JSON.stringify(fbData[k])){state[k]=fbData[k];changed=true;}
-      });
-      migrateExpAccounts(); // クラウドの旧科目リストで上書きされた場合も再移行
-      ['products','unlisted','removed','amazon_fba','amazon_self','mercari','yahoo','returns','sales_priceter','sales_mercari','sales_yahoo','mercari_orders','monthlyData','purchaseLog','_manualPending','sales_yafuoku','sales_mercari_direct','sales_rakuma'].forEach(k=>{if(!Array.isArray(state[k]))state[k]=[];});
-      if(!Array.isArray(state.customChannels))state.customChannels=[];if(!state.sales_custom||typeof state.sales_custom!=='object'||Array.isArray(state.sales_custom))state.sales_custom={};
-if(!state.colorConfig||typeof state.colorConfig!=='object')state.colorConfig={normal:{white:1},titles:{}};
-if(!state.colorConfig.titles)state.colorConfig.titles={};
-if(!state.colorConfig.normal)state.colorConfig.normal={white:1};
-if(state.colorConfig.normal.white===undefined)state.colorConfig.normal.white=1;
-      ['nai','lastUpload','pendingShip','removedPending'].forEach(k=>{if(!state[k]||typeof state[k]!=='object')state[k]={};});
-      if(!state.yahoo_fees||typeof state.yahoo_fees!=='object')state.yahoo_fees={commission:6.5,pr_ad:0,coupons:[]};
-      if(!state.auction_fees||typeof state.auction_fees!=='object')state.auction_fees={commission:7.7,pr_ad:0,high_price_rate:0,high_price_threshold:0,high_price_target:0,coupons:[]};
-      if(!state.sheets)state.sheets=[];
-      try{const ds=await Promise.race([fbRef.child('monthly_detail').once('value'),new Promise((_,r)=>setTimeout(()=>r('timeout'),3000))]);const det=ds.val();if(det){if(!window._mdCache)window._mdCache={};Object.entries(det).forEach(([k,v])=>{window._mdCache[k]=v;});try{_mdCloudReconcile(det).catch(e=>console.warn('cloud reconcile:',e));}catch(e){}}}catch(e){}
-      if(state.sheets.length>0)state.mode='auto';
-      if(_recoverDetectedColors())changed=true;
-      // Save to localStorage as cache
-      SS('inv_products',state.products);SS('inv_unlisted',state.unlisted);SS('inv_removed',state.removed);SS('inv_amazon_fba',state.amazon_fba);SS('inv_amazon_self',state.amazon_self);SS('inv_mercari',state.mercari);SS('inv_yahoo',state.yahoo);SS('inv_returns',state.returns);SS('inv_nai',state.nai);SS('inv_sync',state.lastSync);SS('inv_upload',state.lastUpload);SS('inv_sheets',state.sheets);SS('inv_gas',state.gasUrl);SS('inv_gas_token',state.gasToken);SS('inv_sales_priceter',state.sales_priceter);SS('inv_sales_mercari',state.sales_mercari);SS('inv_sales_yahoo',state.sales_yahoo);SS('inv_mercari_orders',state.mercari_orders);SS('inv_yahoo_fees',state.yahoo_fees);SS('inv_auction_fees',state.auction_fees);SS('inv_pending',state.pendingShip);SS('inv_manual_pending',state._manualPending);SS('inv_monthly',state.monthlyData);SS('inv_purchase_log',state.purchaseLog);SS('inv_sel_year',state.selectedYear);SS('inv_sel_month',state.selectedMonth);SS('inv_removed_pending',state.removedPending);
-      window._fbPulled=true;
-      if(changed){renderAll();console.log('Firebase sync: updated from cloud');}
-      else console.log('Firebase sync: already up to date');
-    } else {
-      // Firebase empty — upload localStorage data
-      window._fbPulled=true;
-      save();
-      console.log('Firebase sync: uploaded local data');
-    }
-  }catch(e){console.warn('Background Firebase sync skipped:',e);}
-})();</script>
+_cloudBoot().catch(e=>console.warn('cloud boot:',e));
+</script>
 </body>
 </html>

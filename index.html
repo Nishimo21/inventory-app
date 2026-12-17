@@ -227,6 +227,12 @@ function _clAtKey(at){return String(at||'').replace(/[.#$\[\]\/]/g,'_');}
 function _clDetKey(d){return _clAtKey(d&&d._at)+'_'+_mdHash(_mdStable(d));}
 function _clErrMsg(e){const s=String((e&&e.message)||e||'');if(/timeout/i.test(s))return 'タイムアウト';if(/PERMISSION_DENIED|permission/i.test(s))return '権限エラー（クラウド側の設定を確認）';if(/auth/i.test(s))return '認証失敗';if(/network|offline|disconnect/i.test(s))return 'ネットワークエラー';return s.slice(0,120)||'不明なエラー';}
 // 共有データ（送信内容）。JSON を通して undefined を落とし、Firebase が拒否する値を含めない
+// Firebase のキーに使えない文字（. # $ / [ ] と空のキー）を往復変換する。送信時にキーを符号化し、受信時に元へ戻す（値は変えない）
+function _clEncKey(k){if(k==='')return '%E';return String(k).replace(/%/g,'%25').replace(/\./g,'%2E').replace(/#/g,'%23').replace(/\$/g,'%24').replace(/\//g,'%2F').replace(/\[/g,'%5B').replace(/\]/g,'%5D');}
+function _clDecKey(k){if(k==='%E')return '';return String(k).replace(/%2E/g,'.').replace(/%23/g,'#').replace(/%24/g,'$').replace(/%2F/g,'/').replace(/%5B/g,'[').replace(/%5D/g,']').replace(/%25/g,'%');}
+function _clEncKeys(v){if(Array.isArray(v))return v.map(_clEncKeys);if(v&&typeof v==='object'){const o={};Object.keys(v).forEach(k=>{o[_clEncKey(k)]=_clEncKeys(v[k]);});return o;}return v;}
+function _clDecKeys(v){if(Array.isArray(v))return v.map(_clDecKeys);if(v&&typeof v==='object'){const o={};Object.keys(v).forEach(k=>{o[_clDecKey(k)]=_clDecKeys(v[k]);});return o;}return v;}
+window._clEncKeys=_clEncKeys;window._clDecKeys=_clDecKeys;
 function _cloudPayload(){
   // 基準月の手数料設定（投影値）は月別の保存値 feesMonthly に写してから、投影値そのものは共有データから外す（基準月の違いで版が進まないように）
   try{if(typeof _feesKey==='function'&&typeof _feesSnap==='function'){if(!state.feesMonthly||typeof state.feesMonthly!=='object'||Array.isArray(state.feesMonthly))state.feesMonthly={};const k=_feesKey();if(!state.feesYM)state.feesYM=k;if(state.feesYM===k)state.feesMonthly[k]=_feesSnap();}}catch(e){}
@@ -283,7 +289,7 @@ window._cloudStashExport=_cloudStashExport;window._cloudStashDrop=_cloudStashDro
 // 明細のアップロード（不変: 既にあれば書かない）
 async function _cloudPutDetail(id,atKey,det){
   const r=fbRoot.child('detail/'+id+'/'+atKey);
-  const v=JSON.parse(JSON.stringify(det));
+  const v=_clEncKeys(JSON.parse(JSON.stringify(det)));
   const tr=await Promise.race([r.transaction(cur=>{if(cur!==null&&cur!==undefined)return;return v;}),_clTimeout(60000)]);
   if(!tr||(!tr.committed&&!(tr.snapshot&&tr.snapshot.val())))throw new Error('明細 '+id+' を保存できません');
   return true;
@@ -359,7 +365,7 @@ async function _cloudPush(reason){
     }
     // 2. 版（不変ノード）
     const n2=_cl.baseRev+1,key2=(n2===n)?key:String(n2).padStart(6,'0')+'_'+_cl.dev+'_'+Date.now().toString(36);
-    await Promise.race([fbRoot.child('ver/'+key2).set({rev:n2,at:now,by:_cl.dev,app:APP_VER,state:payload,det}),_clTimeout(60000)]);
+    await Promise.race([fbRoot.child('ver/'+key2).set({rev:n2,at:now,by:_cl.dev,app:APP_VER,state:_clEncKeys(payload),det}),_clTimeout(60000)]);
     // 3. 確定（比較交換）: 取得時の版が今も有効なときだけ rev を進める。応答待ちの間は pendingKey を記録（応答が遅れてタイムアウトしても版ノードを消さない）
     const base=_cl.baseRev;let seen=null;_cl.pending=(_cl.pending||[]).concat([{key:key2,rev:n2,at:now}]);_cl.pendingKey=key2;_clPersist();
     const trP=fbRoot.child('meta').transaction(cur=>{const r=(cur&&typeof cur.rev==='number')?cur.rev:0;seen=r;if(r!==base)return;return {rev:n2,key:key2,at:now,by:_cl.dev,app:APP_VER,hash,prevKey:_cl.baseKey||null};});
@@ -425,9 +431,10 @@ async function _cloudPull(opts){
     let ver=null;
     for(let i=0;i<3;i++){ver=await _clRetry(()=>_cloudGet('ver/'+meta.key,60000),2);const m2=await _clRetry(()=>_cloudGet('meta',30000),2);if(m2&&m2.key===meta.key)break;meta=m2;ver=null;}
     if(!ver||!ver.state||typeof ver.state!=='object')throw new Error('版データを取得できません');
+    ver.state=_clDecKeys(ver.state);
     // 明細（版が参照する全部）
     const dets={};
-    for(const [id,ak] of Object.entries(ver.det||{})){if(!ak)continue;const loc=_clLocalDetail(id);if(loc&&_clDetKey(loc)===ak)continue;const d=await _clRetry(()=>_cloudGet('detail/'+id+'/'+ak,60000),2);if(!d||typeof d!=='object')throw new Error('明細（'+id+'）を取得できません');dets[id]=d;}
+    for(const [id,ak] of Object.entries(ver.det||{})){if(!ak)continue;const loc=_clLocalDetail(id);if(loc&&_clDetKey(loc)===ak)continue;const d=await _clRetry(()=>_cloudGet('detail/'+id+'/'+ak,60000),2);if(!d||typeof d!=='object')throw new Error('明細（'+id+'）を取得できません');dets[id]=_clDecKeys(d);}
     // 未送信の変更の有無（同期済みハッシュと違う／新方式で一度も同期していないのに実データがある）
     const curPayload=_cloudPayload();const curHash=_cloudSyncHash(curPayload);
     const unsent=(_cl.syncedHash?curHash!==_cl.syncedHash:_cloudCore(curPayload)>0);
